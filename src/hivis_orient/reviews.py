@@ -1,0 +1,140 @@
+"""Reviewed camera orientations: corrections from a person checking the results.
+
+``reviews/orientation_reviews.csv`` (one row per camera, or per epoch) gives a reviewed view
+azimuth with a tolerance (half-width, deg; e.g. 22.5 for a compass point) and, optionally,
+a reviewed camera position. The reviews are used
+
+* to validate the orientation pipeline (``hivis_orient validate``: proxy ``reviewed``), never
+  as a prior there, so that they stay independent of it; and
+* by the height fit, in place of the pipeline's azimuth and position.
+
+Columns: camId, epoch (blank for every epoch, else an index or ``epochN``), azimuth_deg,
+azimuth_tol_deg, lat, lng (blank to keep the NIMS position), source, date, note, flag (``ok``:
+the pipeline is right; ``wrong``; ``unsure``; blank). A row may carry only a flag and a note,
+with no azimuth: then the pipeline's azimuth is kept. ``hivis_orient review`` edits the file.
+"""
+from __future__ import annotations
+
+import csv
+import logging
+import threading
+from datetime import date
+from functools import lru_cache
+from pathlib import Path
+
+import pandas as pd
+
+log = logging.getLogger(__name__)
+
+REVIEWS = Path(__file__).resolve().parents[2] / "reviews" / "orientation_reviews.csv"
+DEFAULT_TOL_DEG = 22.5
+FIELDS = ["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng", "source", "date", "note", "flag"]
+FLAGS = ("ok", "wrong", "unsure")
+_write_lock = threading.Lock()
+
+
+def _epoch_index(v) -> int | None:
+    if v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip() == "":
+        return None
+    s = str(v).strip().lower().removeprefix("epoch")
+    return int(float(s))
+
+
+@lru_cache(maxsize=4)
+def load(path: str | None = None) -> pd.DataFrame:
+    p = Path(path) if path else REVIEWS
+    if not p.exists():
+        return pd.DataFrame(columns=["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng"])
+    try:
+        t = pd.read_csv(p, dtype={"camId": str})
+    except Exception as e:  # noqa: BLE001 - a broken review file must not stop a run
+        log.warning("cannot read %s: %s", p, e)
+        return pd.DataFrame(columns=["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng"])
+    t["epoch_index"] = [_epoch_index(v) for v in t.get("epoch", [None] * len(t))]
+    return t
+
+
+def lookup(cam_id: str, epoch=None, path: str | None = None) -> dict | None:
+    """The review of a camera epoch (an epoch-specific row first, then a camera-wide one)."""
+    t = load(path)
+    if t.empty:
+        return None
+    rows = t[t["camId"] == cam_id]
+    if rows.empty:
+        return None
+    e = _epoch_index(epoch)
+    exact = rows[rows["epoch_index"] == e] if e is not None else rows.iloc[0:0]
+    r = (exact if not exact.empty else rows[rows["epoch_index"].isna()])
+    if r.empty:
+        return None
+    r = r.iloc[0]
+
+    def num(k):
+        v = r.get(k)
+        return None if v is None or pd.isna(v) else float(v)
+    return {"azimuth_deg": num("azimuth_deg"), "azimuth_tol_deg": num("azimuth_tol_deg") or DEFAULT_TOL_DEG,
+            "lat": num("lat"), "lng": num("lng"),
+            **{k: (None if pd.isna(r.get(k)) else str(r.get(k))) for k in ("source", "date", "note", "flag")}}
+
+
+def read_rows(path: str | Path | None = None) -> list[dict]:
+    """The review file's rows as strings (blank for missing values), in file order."""
+    p = Path(path) if path else REVIEWS
+    if not p.exists():
+        return []
+    with open(p, newline="", encoding="utf-8") as f:
+        return [{k: (v or "") for k, v in r.items() if k is not None} for r in csv.DictReader(f)]
+
+
+def _key(r: dict) -> tuple[str, int | None]:
+    return str(r.get("camId", "")).strip(), _epoch_index(r.get("epoch"))
+
+
+def _cell(v: str, always: bool = False) -> str:
+    """A CSV cell; notes are always quoted, as in the hand-written rows, to keep diffs small."""
+    v = str(v)
+    if v and (always or any(c in v for c in ',"\n\r')):
+        return '"' + v.replace('"', '""') + '"'
+    return v
+
+
+def upsert(review: dict, path: str | Path | None = None, delete: bool = False) -> list[dict]:
+    """Add or replace the review of (camId, epoch), or delete it; other rows and columns are kept.
+
+    ``epoch`` blank means every epoch of the camera. Returns the file's rows after the change."""
+    p = Path(path) if path else REVIEWS
+    review = {k: ("" if v is None else str(v).strip()) for k, v in review.items()}
+    if not review.get("camId"):
+        raise ValueError("camId is required")
+    if review.get("flag") and review["flag"] not in FLAGS:
+        raise ValueError(f"flag must be one of {FLAGS}")
+    for k in ("azimuth_deg", "azimuth_tol_deg", "lat", "lng"):
+        if review.get(k):
+            float(review[k])                       # raises ValueError on a bad number
+    if review.get("azimuth_deg"):
+        review["azimuth_deg"] = f"{float(review['azimuth_deg']) % 360:g}"
+    review.setdefault("date", date.today().isoformat())
+    review["date"] = review["date"] or date.today().isoformat()
+    with _write_lock:
+        rows = read_rows(p)
+        fields = list(rows[0].keys()) if rows else []
+        fields += [k for k in FIELDS if k not in fields]
+        key = _key(review)
+        kept = [r for r in rows if _key(r) != key]
+        if not delete:
+            new = {k: review.get(k, "") for k in fields}
+            # replace in place, so that the file stays in the reviewer's order
+            idx = next((i for i, r in enumerate(rows) if _key(r) == key), None)
+            if idx is None:
+                kept.append(new)
+            else:
+                kept.insert(sum(1 for r in rows[:idx] if _key(r) != key), new)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".csv.tmp")
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
+            f.write(",".join(_cell(k) for k in fields) + "\n")
+            for r in kept:
+                f.write(",".join(_cell(r.get(k, ""), always=(k == "note")) for k in fields) + "\n")
+        tmp.replace(p)
+        load.cache_clear()
+    return kept

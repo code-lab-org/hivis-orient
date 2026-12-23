@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HIVIS orientation review</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --line: #dde1e6; --text: #1d2329; --muted: #66707a;
+    --accent: #2a6fdb; --ok: #1f9d55; --wrong: #d23f3f; --unsure: #d68a00; --review: #ff7a1a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+               color: var(--text); background: var(--bg); }
+  #app { display: grid; grid-template-columns: 300px 1fr 380px; height: 100vh; }
+  aside, #panel { background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  aside { border-right: 1px solid var(--line); }
+  #panel { border-left: 1px solid var(--line); overflow-y: auto; }
+  h1 { font-size: 14px; margin: 0; padding: 10px 12px 4px; }
+  .sub { color: var(--muted); font-size: 11px; padding: 0 12px 8px; word-break: break-all; }
+  .filters { padding: 0 12px 8px; display: grid; gap: 6px; border-bottom: 1px solid var(--line); }
+  input[type=text], input[type=number], select, textarea {
+    font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; width: 100%; background: #fff; }
+  textarea { resize: vertical; min-height: 90px; }
+  .chips { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .chip { border: 1px solid var(--line); border-radius: 10px; padding: 1px 8px; cursor: pointer; user-select: none;
+          background: #fff; }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #count { color: var(--muted); font-size: 11px; }
+  #list { overflow-y: auto; flex: 1; }
+  .item { padding: 5px 12px; border-bottom: 1px solid #f0f2f4; cursor: pointer; display: grid;
+          grid-template-columns: 10px 1fr auto; gap: 6px; align-items: center; }
+  .item:hover { background: #f2f6fd; }
+  .item.sel { background: #e3edfc; }
+  .item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: transparent; border: 1px solid #c5cbd2; }
+  .dot.ok { background: var(--ok); border-color: var(--ok); }
+  .dot.wrong { background: var(--wrong); border-color: var(--wrong); }
+  .dot.unsure { background: var(--unsure); border-color: var(--unsure); }
+  .dot.note { background: #9aa3ad; border-color: #9aa3ad; }
+  .cls { font-size: 11px; font-weight: 600; padding: 0 5px; border-radius: 3px; background: #eef0f3; color: var(--muted); }
+  .cls.A { background: #dff3e7; color: #17663a; } .cls.B { background: #e3edfc; color: #1f4f9e; }
+  .cls.C { background: #fdf0d9; color: #8a5a00; } .cls.D { background: #fbe1e1; color: #8f2626; }
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .tabs { display: flex; gap: 2px; padding: 6px 8px 0; background: var(--bg); align-items: end; }
+  .tab { padding: 5px 12px; border: 1px solid var(--line); border-bottom: none; border-radius: 5px 5px 0 0;
+         cursor: pointer; background: #eceff3; }
+  .tab.on { background: var(--panel); font-weight: 600; }
+  .tabs .hint { margin-left: auto; color: var(--muted); font-size: 11px; padding-bottom: 4px; }
+  #views { flex: 1; display: flex; flex-direction: column; border-top: 1px solid var(--line); min-height: 0; }
+  #views > div { flex: 1 1 0; min-height: 0; position: relative; }
+  #figure { display: none; background: #22272e; align-items: center; justify-content: center; }
+  #cam { display: none; flex-direction: column; background: #1b1f24; color: #d8dde3; border-top: 2px solid #11151a; }
+  .camimg { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; }
+  .camimg img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
+  .camimg .none { color: #9aa3ad; padding: 20px; text-align: center; }
+  .camimg .nav { position: absolute; top: 50%; transform: translateY(-50%); background: rgba(0,0,0,.45); color: #fff;
+                 border: none; font-size: 22px; width: 36px; height: 56px; cursor: pointer; border-radius: 4px; }
+  .camimg .nav:hover { background: rgba(0,0,0,.7); }
+  .camimg .prev { left: 6px; } .camimg .next { right: 6px; }
+  .cambar { display: flex; gap: 12px; align-items: center; padding: 4px 10px; font-size: 12px; background: #11151a; }
+  .cambar a { color: #8fb8ff; margin-left: auto; }
+  .strip { display: flex; gap: 4px; overflow-x: auto; padding: 4px 6px; background: #11151a; flex: none; }
+  .strip img { height: 46px; border: 2px solid transparent; border-radius: 2px; cursor: pointer; opacity: .75; }
+  .strip img.cloudy { filter: grayscale(.6); }
+  .strip img.on { border-color: #ffcc33; opacity: 1; }
+  #figure img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #figure .none { color: #aab; }
+  .legend { background: rgba(255,255,255,.92); padding: 6px 8px; border-radius: 4px; line-height: 1.6;
+            box-shadow: 0 1px 3px rgba(0,0,0,.3); font-size: 12px; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; }
+  section { padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 6px; }
+  #title { font-size: 14px; font-weight: 600; word-break: break-all; }
+  #desc { color: var(--muted); margin-top: 2px; }
+  dl { display: grid; grid-template-columns: 110px 1fr; gap: 2px 8px; margin: 8px 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .warn { color: var(--wrong); }
+  .thumbs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .thumbs figure { margin: 0; cursor: pointer; }
+  .thumbs img { width: 100%; height: 70px; object-fit: cover; border: 1px solid var(--line); border-radius: 3px; display: block; }
+  .thumbs figcaption { font-size: 10px; color: var(--muted); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .flagbtns { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .flagbtns button { padding: 7px 0; font: inherit; font-weight: 600; border-radius: 5px; cursor: pointer;
+                     border: 2px solid var(--line); background: #fff; }
+  .flagbtns button[data-flag=ok].on { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .flagbtns button[data-flag=wrong].on { background: var(--wrong); border-color: var(--wrong); color: #fff; }
+  .flagbtns button[data-flag=unsure].on { background: var(--unsure); border-color: var(--unsure); color: #fff; }
+  .flagbtns button.on kbd { color: var(--text); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .field { margin-top: 8px; }
+  .actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .actions button { font: inherit; padding: 6px 12px; border-radius: 5px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  .actions button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .actions button.danger { color: var(--wrong); margin-left: auto; }
+  #status { font-size: 11px; margin-top: 6px; min-height: 16px; color: var(--muted); }
+  #status.dirty { color: var(--unsure); } #status.err { color: var(--wrong); }
+  .small { font-size: 11px; color: var(--muted); }
+  kbd { font: 10px ui-monospace, monospace; border: 1px solid #ccd; border-bottom-width: 2px; border-radius: 3px; padding: 0 3px; background: #fafbfc; }
+  #lightbox { position: fixed; inset: 0; background: rgba(10,12,16,.9); display: none; z-index: 2000;
+              align-items: center; justify-content: center; flex-direction: column; }
+  #lightbox img { max-width: 94vw; max-height: 88vh; object-fit: contain; background: #fff; }
+  #lightbox .cap { color: #dde; margin-top: 8px; }
+  .leaflet-container { cursor: crosshair; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <h1>Orientation review</h1>
+    <div class="sub" id="outdir"></div>
+    <div class="filters">
+      <input type="text" id="q" placeholder="Search camera…  ( / )">
+      <div class="chips" id="clsChips"><span class="small">Class</span></div>
+      <select id="statusSel">
+        <option value="all">All review states</option>
+        <option value="unreviewed">Not reviewed</option>
+        <option value="reviewed">Reviewed</option>
+        <option value="ok">Flag: OK</option>
+        <option value="wrong">Flag: wrong</option>
+        <option value="unsure">Flag: unsure</option>
+      </select>
+      <div id="count"></div>
+    </div>
+    <div id="list"></div>
+  </aside>
+
+  <main>
+    <div class="tabs">
+      <div class="tab on" data-view="map">Map</div>
+      <div class="tab" data-view="split">Map + camera</div>
+      <div class="tab" data-view="camera">Camera image</div>
+      <div class="tab" data-view="figure">fov_map.png</div>
+      <span class="hint">Click map: reviewed azimuth · Shift+click: move camera · <kbd>M</kbd> view · <kbd>[</kbd><kbd>]</kbd> frame</span>
+    </div>
+    <div id="views">
+      <div id="map"></div>
+      <div id="cam">
+        <div class="camimg"><img id="camImg" alt="camera frame"><div class="none" id="camNone"></div>
+          <button class="nav prev" id="camPrev" title="Previous frame ([)">‹</button>
+          <button class="nav next" id="camNext" title="Next frame (])">›</button></div>
+        <div class="cambar"><span id="camCap"></span><a id="camFull" target="_blank" rel="noopener">full resolution ↗</a></div>
+        <div class="strip" id="strip"></div>
+      </div>
+      <div id="figure"></div>
+    </div>
+  </main>
+
+  <div id="panel">
+    <section>
+      <div id="title">—</div>
+      <div id="desc"></div>
+      <dl id="facts"></dl>
+    </section>
+    <section>
+      <h2>Other figures</h2>
+      <div class="thumbs" id="thumbs"></div>
+    </section>
+    <section>
+      <h2>Review</h2>
+      <div class="flagbtns">
+        <button data-flag="ok" title="The pipeline's orientation is right (1)">✓ OK <kbd>1</kbd></button>
+        <button data-flag="wrong" title="The pipeline's orientation is wrong (2)">✗ Wrong <kbd>2</kbd></button>
+        <button data-flag="unsure" title="Cannot tell / needs another look (3)">? Unsure <kbd>3</kbd></button>
+      </div>
+      <div class="row2">
+        <div><label for="az">Reviewed azimuth (°)</label><input type="number" id="az" step="0.5" min="0" max="360"></div>
+        <div><label for="tol">Tolerance ± (°)</label><input type="number" id="tol" step="0.5" min="0" max="180"></div>
+      </div>
+      <div class="row2">
+        <div><label for="lat">Reviewed lat</label><input type="number" id="lat" step="0.00001"></div>
+        <div><label for="lng">Reviewed lng</label><input type="number" id="lng" step="0.00001"></div>
+      </div>
+      <div class="field">
+        <label for="scope">Applies to</label>
+        <select id="scope">
+          <option value="all">All epochs of this camera</option>
+          <option value="epoch">This epoch only</option>
+        </select>
+      </div>
+      <div class="field"><label for="note">Comment <span class="small">(<kbd>N</kbd>)</span></label>
+        <textarea id="note" placeholder="What you checked and what you saw…"></textarea></div>
+      <div class="field"><label for="source">Source</label><input type="text" id="source"></div>
+      <div class="actions">
+        <button class="primary" id="saveNext" title="Ctrl+Enter">Save &amp; next</button>
+        <button id="save" title="Ctrl+S">Save</button>
+        <button id="usePipe" title="Copy the pipeline azimuth into the form">Use pipeline az</button>
+        <button class="danger" id="del">Delete review</button>
+      </div>
+      <div id="status"></div>
+      <p class="small">Leave the azimuth blank to record only a flag and comment (the pipeline azimuth is then kept).
+        <kbd>J</kbd>/<kbd>K</kbd> next/previous · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> flag · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> save &amp; next</p>
+    </section>
+  </div>
+</div>
+<div id="lightbox"><img alt=""><div class="cap"></div></div>
+
+<script>
+"use strict";
+const TILES = "__TILES__";
+const DEFAULT_SOURCE = "visual review (review page)";
+const FIG_LABELS = {"fov_map.png": "FOV map", "sun_track_overlay.png": "Sun track", "skyline_match.png": "Skyline",
+  "yaw_evidence.png": "Yaw evidence", "masks.png": "Masks", "illumination_stats.png": "Illumination"};
+
+let items = [], rows = [], view = [], cur = -1, dirty = false;
+let fr = {list: [], j: -1, fallback: null, token: 0};      // camera frames of the shown epoch
+let flow = {camId: null, info: null};                       // NHD flow at the shown camera
+const st = {q: "", cls: new Set(), status: "all"};
+const $ = id => document.getElementById(id);
+const key = it => it.camId + "#" + it.epoch;
+
+// ---------- reviews ----------
+function epochIndex(v) {
+  if (v == null) return null;
+  const s = String(v).trim().toLowerCase().replace(/^epoch/, "");
+  return s === "" ? null : parseInt(s, 10);
+}
+function reviewOf(it) {
+  const mine = rows.filter(r => r.camId === it.camId);
+  return mine.find(r => epochIndex(r.epoch) === it.epoch) || mine.find(r => epochIndex(r.epoch) === null) || null;
+}
+function stateOf(it) {
+  const r = reviewOf(it);
+  if (!r) return "";
+  return r.flag || "note";
+}
+
+// ---------- list ----------
+function buildChips() {
+  const classes = [...new Set(items.map(i => i.confidence || "–"))].sort();
+  for (const c of classes) {
+    const el = document.createElement("span");
+    el.className = "chip"; el.textContent = c;
+    el.onclick = () => { st.cls.has(c) ? st.cls.delete(c) : st.cls.add(c); el.classList.toggle("on"); refilter(); };
+    $("clsChips").appendChild(el);
+  }
+}
+function refilter(keepKey, quiet) {
+  const k = keepKey || (view[cur] && key(view[cur]));
+  const oldCur = cur;
+  const q = st.q.toLowerCase();
+  view = items.filter(it => {
+    if (q && !(it.camId.toLowerCase().includes(q) || (it.name || "").toLowerCase().includes(q))) return false;
+    if (st.cls.size && !st.cls.has(it.confidence || "–")) return false;
+    const s = stateOf(it);
+    if (st.status === "unreviewed" && s) return false;
+    if (st.status === "reviewed" && !s) return false;
+    if (["ok", "wrong", "unsure"].includes(st.status) && s !== st.status) return false;
+    return true;
+  });
+  const done = items.filter(it => stateOf(it)).length;
+  $("count").textContent = `${view.length} shown · ${done}/${items.length} epochs reviewed`;
+  renderList();
+  const idx = view.findIndex(it => key(it) === k);
+  if (idx >= 0) { cur = idx; markSel(); return; }
+  cur = -1;                                   // the shown camera is filtered out
+  if (!quiet && view.length) select(Math.max(0, Math.min(oldCur, view.length - 1)), true);
+}
+function renderList() {
+  const frag = document.createDocumentFragment();
+  view.forEach((it, i) => {
+    const d = document.createElement("div");
+    d.className = "item"; d.dataset.i = i;
+    const dot = document.createElement("span"); dot.className = "dot " + stateOf(it);
+    const nm = document.createElement("span"); nm.className = "nm";
+    nm.textContent = it.camId + (it.nEpochs > 1 ? `  · e${it.epoch}` : ""); nm.title = it.camId;
+    const c = document.createElement("span"); c.className = "cls " + (it.confidence || "");
+    c.textContent = it.confidence || "–";
+    d.append(dot, nm, c);
+    d.onclick = () => select(i);
+    frag.appendChild(d);
+  });
+  $("list").replaceChildren(frag);
+  markSel();
+}
+function markSel() {
+  document.querySelectorAll(".item.sel").forEach(e => e.classList.remove("sel"));
+  const el = $("list").querySelector(`.item[data-i="${cur}"]`);
+  if (el) { el.classList.add("sel"); el.scrollIntoView({block: "nearest"}); }
+}
+function select(i, force) {
+  if (i < 0 || i >= view.length) return;
+  if (dirty && !force && !confirm("Discard the unsaved review of this camera?")) return;
+  cur = i; markSel(); show(view[i]);
+  history.replaceState(null, "", "#" + encodeURIComponent(view[i].camId) + "/" + view[i].epoch);
+}
+
+// ---------- detail ----------
+const fmt = (v, d = 1, u = "°") => v == null ? "—" : `${(+v).toFixed(d)}${u}`;
+function show(it) {
+  $("title").textContent = it.camId + (it.nEpochs > 1 ? `  (epoch ${it.epoch} of ${it.nEpochs})` : "");
+  $("desc").textContent = [it.name, it.desc].filter(Boolean).join(" — ");
+  const facts = [
+    ["Azimuth", `${fmt(it.azimuth)} ± ${fmt(it.azimuthSd)}`],
+    ["95% interval", it.ci95 ? `${fmt(it.ci95[0], 0)} – ${fmt(it.ci95[1], 0)}` : "—"],
+    ["Class / source", `${it.confidence || "—"} · ${it.source || "—"}`],
+    ["HFOV", fmt(it.hfov)], ["Elevation / roll", `${fmt(it.elevation)} / ${fmt(it.roll)}`],
+    ["Stated in desc", fmt(it.stated, 0)], ["Desc. stream dir.", fmt(it.stream, 0)],
+    ["Upstream (NHD)", flow.camId === it.camId ? flowText(flow.info) : "…"],
+    ["Epoch", `${it.start || "?"} → ${it.end || "?"} · ${it.nFrames ?? "?"} frames`],
+    ["Position", it.lat == null ? "—" : `${it.lat.toFixed(5)}, ${it.lng.toFixed(5)}`],
+  ];
+  const dl = $("facts"); dl.replaceChildren();
+  for (const [k, v] of facts) {
+    const dt = document.createElement("dt"); dt.textContent = k;
+    const dd = document.createElement("dd"); dd.textContent = v;
+    dl.append(dt, dd);
+  }
+  if (it.flags.length) {
+    const dt = document.createElement("dt"); dt.textContent = "Flags";
+    const dd = document.createElement("dd"); dd.className = "warn"; dd.textContent = it.flags.join("; ");
+    dl.append(dt, dd);
+  }
+  // figures
+  const base = `/fig/${encodeURIComponent(it.dir)}/${it.epochDir}/`;
+  const fig = $("figure"); fig.replaceChildren();
+  if (it.figures.includes("fov_map.png")) {
+    const img = document.createElement("img"); img.src = base + "fov_map.png"; img.alt = "fov_map.png";
+    fig.appendChild(img);
+  } else {
+    const p = document.createElement("div"); p.className = "none"; p.textContent = "No fov_map.png for this epoch (no imagery).";
+    fig.appendChild(p);
+  }
+  const th = $("thumbs"); th.replaceChildren();
+  it.figures.forEach((f, j) => {
+    const fg = document.createElement("figure");
+    const img = document.createElement("img"); img.src = base + f; img.loading = "lazy"; img.alt = f;
+    const cap = document.createElement("figcaption"); cap.textContent = FIG_LABELS[f] || f;
+    fg.append(img, cap);
+    fg.onclick = () => openLightbox(it.figures.map(f => ({src: base + f, cap: FIG_LABELS[f] || f})), j);
+    th.appendChild(fg);
+  });
+  loadForm(it);
+  loadFrames(it);                                           // resets the frames before the map redraws
+  drawMap(true);
+  loadFlow(it);
+}
+
+// ---------- NHD flow (NLDI flowlines, cached by the pipeline) ----------
+function flowText(f) {
+  return f ? `${fmt(f.upstream, 0)} · river ${f.distance.toFixed(0)} m from camera` : "no NHD flowline";
+}
+async function loadFlow(it) {
+  if (flow.camId !== it.camId) {
+    flow = {camId: it.camId, info: null, pending: true};
+    let info = null;
+    try { info = await fetch(`/api/flow/${encodeURIComponent(it.dir)}`).then(r => r.json()); } catch (e) { /* none */ }
+    if (flow.camId !== it.camId) return;                    // another camera was selected meanwhile
+    flow = {camId: it.camId, info};
+  }
+  const dd = [...$("facts").querySelectorAll("dt")].find(d => d.textContent === "Upstream (NHD)")?.nextElementSibling;
+  if (dd) dd.textContent = flowText(flow.info);
+  drawMap();
+}
+
+// ---------- camera frames (public NIMS S3; manifest-chosen) ----------
+async function loadFrames(it) {
+  const token = ++fr.token;
+  fr = {list: [], j: -1, fallback: null, token};
+  $("strip").replaceChildren(); $("camCap").textContent = "Loading frames…"; $("camImg").removeAttribute("src");
+  let out = {frames: [], best: null};
+  try { out = await fetch(`/api/frames/${encodeURIComponent(it.dir)}/${it.epochDir}`).then(r => r.json()); }
+  catch (e) { /* fall back below */ }
+  if (token !== fr.token) return;                           // another camera was selected meanwhile
+  fr.list = out.frames || [];
+  if (!fr.list.length) {
+    const f = ["sun_track_overlay.png", "skyline_match.png", "masks.png"].find(x => it.figures.includes(x));
+    fr.fallback = f ? {src: `/fig/${encodeURIComponent(it.dir)}/${it.epochDir}/${f}`, f} : null;
+  }
+  const strip = document.createDocumentFragment();
+  fr.list.forEach((f, j) => {
+    const im = document.createElement("img");
+    im.src = f.thumb; im.loading = "lazy"; im.title = `${f.local || f.utc} · ${f.dayType} · sun ${f.sunAz}°/${f.sunEl}°`;
+    if (f.dayType !== "clear") im.classList.add("cloudy");
+    im.onclick = () => showFrame(j);
+    strip.appendChild(im);
+  });
+  $("strip").replaceChildren(strip);
+  showFrame(fr.list.length ? (out.best ?? 0) : -1);
+}
+function showFrame(j) {
+  const img = $("camImg"), none = $("camNone");
+  if (!fr.list.length) {
+    fr.j = -1;
+    $("camPrev").style.display = $("camNext").style.display = "none";
+    $("camFull").style.display = "none";
+    if (fr.fallback) {
+      img.style.display = ""; none.style.display = "none"; img.src = fr.fallback.src;
+      $("camCap").textContent = `No frame list for this camera: saved figure ${fr.fallback.f} (median frame)`;
+    } else {
+      img.style.display = "none"; none.style.display = ""; none.textContent = "No frames or saved figures for this epoch.";
+      $("camCap").textContent = "";
+    }
+    drawMap(); return;
+  }
+  j = (j + fr.list.length) % fr.list.length; fr.j = j;
+  const f = fr.list[j];
+  img.style.display = ""; none.style.display = "none";
+  $("camPrev").style.display = $("camNext").style.display = fr.list.length > 1 ? "" : "none";
+  img.src = f.small;                                        // quick 720 px, then full resolution
+  const full = new Image(); const token = fr.token;
+  full.onload = () => { if (fr.token === token && fr.j === j) img.src = f.full; };
+  full.src = f.full;
+  $("camCap").textContent = `${j + 1}/${fr.list.length} · ${f.local || f.utc} · ${f.dayType} day · ` +
+                            `sun az ${f.sunAz}°, el ${f.sunEl}° (yellow on map)`;
+  $("camFull").href = f.full; $("camFull").style.display = "";
+  $("strip").querySelectorAll("img").forEach((im, k) => im.classList.toggle("on", k === j));
+  $("strip").children[j]?.scrollIntoView({block: "nearest", inline: "center"});
+  drawMap();
+}
+
+// ---------- form ----------
+let flag = "";
+function setFlag(f) {
+  flag = flag === f ? "" : f;
+  document.querySelectorAll(".flagbtns button").forEach(b => b.classList.toggle("on", b.dataset.flag === flag));
+  const it = view[cur];
+  if (flag === "ok" && it && $("az").value === "" && it.azimuth != null) usePipeline();
+  markDirty();
+}
+function usePipeline() {
+  const it = view[cur];
+  if (!it || it.azimuth == null) return;
+  $("az").value = (+it.azimuth).toFixed(1);
+  if ($("tol").value === "") {
+    const half = it.ci95 ? (((it.ci95[1] - it.ci95[0]) % 360 + 360) % 360) / 2 : 22.5;
+    $("tol").value = Math.max(5, Math.min(22.5, Math.ceil(half)));
+  }
+  markDirty(); drawMap();
+}
+function loadForm(it) {
+  const r = reviewOf(it);
+  $("az").value = r?.azimuth_deg ?? ""; $("tol").value = r?.azimuth_tol_deg ?? "";
+  $("lat").value = r?.lat ?? ""; $("lng").value = r?.lng ?? "";
+  $("note").value = r?.note ?? ""; $("source").value = r?.source || DEFAULT_SOURCE;
+  $("scope").value = r ? (epochIndex(r.epoch) === null ? "all" : "epoch") : (it.nEpochs > 1 ? "epoch" : "all");
+  flag = r?.flag || "";
+  document.querySelectorAll(".flagbtns button").forEach(b => b.classList.toggle("on", b.dataset.flag === flag));
+  $("del").disabled = !r;
+  setDirty(false, r ? `Reviewed ${r.date || ""}${epochIndex(r.epoch) === null ? " (all epochs)" : ""}` : "Not reviewed yet");
+}
+function setDirty(d, msg, cls) {
+  dirty = d;
+  const s = $("status"); s.className = cls || (d ? "dirty" : ""); s.textContent = msg ?? (d ? "Unsaved changes" : "");
+}
+function markDirty() { setDirty(true); }
+
+async function post(body) {
+  const res = await fetch("/api/review", {method: "POST", headers: {"Content-Type": "application/json"},
+                                          body: JSON.stringify(body)});
+  const out = await res.json();
+  if (!res.ok) throw new Error(out.error || res.statusText);
+  return out;
+}
+async function save(next) {
+  const it = view[cur]; if (!it) return;
+  const body = {camId: it.camId, epoch: $("scope").value === "all" ? "" : `epoch${it.epoch}`,
+    flag, azimuth_deg: $("az").value, azimuth_tol_deg: $("tol").value, lat: $("lat").value, lng: $("lng").value,
+    source: $("source").value, note: $("note").value.replace(/\s*\n\s*/g, " ").trim()};
+  if (!body.flag && !body.azimuth_deg && !body.note && !body.lat) { setDirty(true, "Nothing to save: set a flag, an azimuth or a comment", "err"); return; }
+  if ((body.lat === "") !== (body.lng === "")) { setDirty(true, "Give both lat and lng, or neither", "err"); return; }
+  // switching scope: drop the review stored under the other scope, so it cannot shadow this one
+  const old = reviewOf(it);
+  try {
+    if (old && epochIndex(old.epoch) !== epochIndex(body.epoch) && $("scope").value === "all"
+        && epochIndex(old.epoch) === it.epoch) {
+      rows = await post({camId: it.camId, epoch: old.epoch, delete: true});
+    }
+    rows = await post(body);
+  } catch (e) { setDirty(true, "Save failed: " + e.message, "err"); return; }
+  const k = key(it), oldCur = cur;
+  setDirty(false, "Saved");
+  refilter(k, true);
+  const i = view.findIndex(x => key(x) === k);
+  if (next || i < 0) {                        // a saved camera can drop out of the filter
+    const n = i >= 0 ? i + 1 : oldCur;
+    if (n < view.length) select(n, true);
+    else if (i >= 0) { cur = i; markSel(); loadForm(it); setDirty(false, "Saved · end of list"); }
+    else if (view.length) select(view.length - 1, true);
+  } else { loadForm(it); setDirty(false, "Saved"); drawMap(); }
+}
+async function del() {
+  const it = view[cur]; const r = it && reviewOf(it);
+  if (!r || !confirm(`Delete the review of ${it.camId}${epochIndex(r.epoch) === null ? " (all epochs)" : ` epoch ${it.epoch}`}?`)) return;
+  try { rows = await post({camId: it.camId, epoch: r.epoch, delete: true}); }
+  catch (e) { setDirty(true, "Delete failed: " + e.message, "err"); return; }
+  refilter(key(it), true);
+  if (view[cur] && key(view[cur]) === key(it)) { loadForm(it); drawMap(); }
+  else if (view.length) select(Math.min(view.length - 1, Math.max(0, cur)), true);
+}
+
+// ---------- map ----------
+const map = L.map("map", {zoomControl: true, maxZoom: 20}).setView([39, -98], 4);
+const imagery = L.tileLayer(TILES, {maxNativeZoom: 16, maxZoom: 20, attribution: "USGS The National Map"}).addTo(map);
+const topo = L.tileLayer(TILES.replace("USGSImageryOnly", "USGSImageryTopo"),
+                         {maxNativeZoom: 16, maxZoom: 20, attribution: "USGS The National Map"});
+L.control.layers({"USGS imagery": imagery, "USGS imagery + topo": topo}, null, {position: "topright"}).addTo(map);
+L.control.scale({imperial: false}).addTo(map);
+const overlay = L.layerGroup().addTo(map);
+const legend = L.control({position: "bottomright"});
+legend.onAdd = () => {
+  const d = L.DomUtil.create("div", "legend");
+  d.innerHTML = '<div><i style="background:#2a6fdb"></i>Pipeline FOV</div>' +
+    '<div><i style="background:#fff;outline:1px solid #888"></i>Pipeline 95% interval</div>' +
+    '<div><i style="background:#ff7a1a"></i>Reviewed view ± tolerance</div>' +
+    '<div><i style="background:#9b59b6"></i>Stated in description</div>' +
+    '<div><i style="background:#16a3a3"></i>Description: up/downstream</div>' +
+    '<div><i style="background:#3fe0ff;outline:1px solid #0b2530"></i>Upstream (NHD flowline)</div>' +
+    '<div><i style="background:#ffcc33"></i>Sun, shown frame</div>';
+  return d;
+};
+legend.addTo(map);
+
+const R_EARTH = 6378137;
+function offset(lat, lng, az, r) {
+  const a = az * Math.PI / 180;
+  return [lat + (r * Math.cos(a)) / R_EARTH * 180 / Math.PI,
+          lng + (r * Math.sin(a)) / (R_EARTH * Math.cos(lat * Math.PI / 180)) * 180 / Math.PI];
+}
+function bearing(from, to) {
+  const dy = (to.lat - from[0]) * Math.PI / 180 * R_EARTH;
+  const dx = (to.lng - from[1]) * Math.PI / 180 * R_EARTH * Math.cos(from[0] * Math.PI / 180);
+  return ((Math.atan2(dx, dy) * 180 / Math.PI) + 360) % 360;
+}
+function wedge(c, az, width, r) {
+  const pts = [c];
+  for (let k = 0; k <= 40; k++) pts.push(offset(c[0], c[1], az - width / 2 + width * k / 40, r));
+  pts.push(c); return pts;
+}
+function arc(c, a0, span, r) {
+  const pts = []; for (let k = 0; k <= 40; k++) pts.push(offset(c[0], c[1], a0 + span * k / 40, r)); return pts;
+}
+function viewRadius() {
+  const b = map.getBounds(), c = map.getCenter();
+  const h = map.distance([b.getSouth(), c.lng], [b.getNorth(), c.lng]);
+  const w = map.distance([c.lat, b.getWest()], [c.lat, b.getEast()]);
+  return 0.4 * Math.min(h, w);
+}
+function drawMap(recenter) {
+  const it = view[cur]; overlay.clearLayers();
+  if (!it || it.lat == null) return;
+  const cam = [it.lat, it.lng];
+  if (recenter) map.setView(cam, 17, {animate: false});
+  const R = viewRadius(), hf = it.hfov || 60;
+  if (it.azimuth != null) {
+    L.polygon(wedge(cam, it.azimuth, hf, R), {color: "#2a6fdb", weight: 2, fillOpacity: 0.18, interactive: false}).addTo(overlay);
+    if (it.ci95) {
+      const span = (((it.ci95[1] - it.ci95[0]) % 360) + 360) % 360;
+      L.polyline(arc(cam, it.ci95[0], span, R * 1.05), {color: "#fff", weight: 4, interactive: false}).addTo(overlay);
+    }
+    L.polyline([cam, offset(cam[0], cam[1], it.azimuth, R * 1.05)],
+               {color: "#fff", weight: 1.5, dashArray: "6 5", interactive: false}).addTo(overlay);
+  }
+  for (const [b, col] of [[it.stated, "#9b59b6"], [it.stream, "#16a3a3"]]) {
+    if (b == null) continue;
+    L.polyline([cam, offset(cam[0], cam[1], b, R * 0.45)], {color: col, weight: 3, interactive: false}).addTo(overlay);
+    L.circleMarker(offset(cam[0], cam[1], b, R * 0.45), {radius: 4, color: col, fillOpacity: 1, interactive: false}).addTo(overlay);
+  }
+  const fl = flow.camId === it.camId ? flow.info : null;
+  if (fl) {                                                 // upstream arrow on the river
+    const len = R * 0.7, tail = fl.nearest;                 // from the river point nearest the camera
+    const head = offset(tail[0], tail[1], fl.upstream, len);
+    const barb = a => offset(head[0], head[1], fl.downstream + a, len * 0.2);
+    for (const [col, w] of [["#0b2530", 7], ["#3fe0ff", 3.5]]) {
+      L.polyline([tail, head], {color: col, weight: w, interactive: false}).addTo(overlay);
+      L.polyline([barb(-30), head, barb(30)], {color: col, weight: w, lineJoin: "miter", interactive: false}).addTo(overlay);
+    }
+  }
+  const f = fr.list[fr.j];
+  if (f) {
+    const end = offset(cam[0], cam[1], f.sunAz, R * 0.75);
+    L.polyline([cam, end], {color: "#ffcc33", weight: 2.5, dashArray: "2 6", interactive: false}).addTo(overlay);
+    L.circleMarker(end, {radius: 9, color: "#b38600", weight: 1, fillColor: "#ffcc33", fillOpacity: 1, interactive: false})
+      .bindTooltip(`sun ${f.sunAz}°`, {permanent: true, direction: "right", className: ""}).addTo(overlay);
+  }
+  L.circleMarker(cam, {radius: 6, color: "#1d2329", weight: 1.5, fillColor: "#fff", fillOpacity: 1, interactive: false})
+    .addTo(overlay);
+  // reviewed view
+  const lat = parseFloat($("lat").value), lng = parseFloat($("lng").value);
+  const rc = Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : cam;
+  if (rc !== cam) {
+    L.polyline([cam, rc], {color: "#ff7a1a", weight: 1, dashArray: "3 4", interactive: false}).addTo(overlay);
+    L.circleMarker(rc, {radius: 6, color: "#ff7a1a", weight: 2, fillColor: "#fff", fillOpacity: 1, interactive: false}).addTo(overlay);
+  }
+  // a moved camera without a reviewed azimuth keeps the pipeline's azimuth (as the height fit does)
+  const revAz = parseFloat($("az").value);
+  const az = Number.isFinite(revAz) ? revAz : (rc !== cam && it.azimuth != null ? it.azimuth : NaN);
+  if (Number.isFinite(az)) {
+    const tol = parseFloat($("tol").value);
+    L.polygon(wedge(rc, az, hf, R * 0.92), {color: "#ff7a1a", weight: 2, fillOpacity: 0.12, dashArray: "8 5", interactive: false}).addTo(overlay);
+    L.polyline([rc, offset(rc[0], rc[1], az, R * 1.12)], {color: "#ff7a1a", weight: 2.5, interactive: false}).addTo(overlay);
+    if (Number.isFinite(revAz) && Number.isFinite(tol) && tol > 0)
+      L.polyline(arc(rc, az - tol, 2 * tol, R * 1.12), {color: "#ff7a1a", weight: 4, interactive: false}).addTo(overlay);
+  }
+}
+map.on("zoomend", () => drawMap());
+map.on("click", e => {
+  const it = view[cur]; if (!it || it.lat == null) return;
+  if (e.originalEvent.shiftKey) {
+    $("lat").value = e.latlng.lat.toFixed(6); $("lng").value = e.latlng.lng.toFixed(6);
+  } else {
+    const lat = parseFloat($("lat").value), lng = parseFloat($("lng").value);
+    const c = Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : [it.lat, it.lng];
+    $("az").value = bearing(c, e.latlng).toFixed(1);
+    if ($("tol").value === "") $("tol").value = 22.5;
+  }
+  markDirty(); drawMap();
+});
+
+// ---------- view tabs, lightbox ----------
+const VIEWS = ["map", "split", "camera", "figure"];
+let curView = "map";
+function setView(v) {
+  if (!VIEWS.includes(v)) v = "split";
+  curView = v;
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.dataset.view === v));
+  $("map").style.display = v === "map" || v === "split" ? "block" : "none";
+  $("cam").style.display = v === "camera" || v === "split" ? "flex" : "none";
+  $("figure").style.display = v === "figure" ? "flex" : "none";
+  if (v === "map" || v === "split") { map.invalidateSize(); drawMap(); }
+  localStorage.setItem("hivisReviewView", v);
+}
+document.querySelectorAll(".tab").forEach(t => t.onclick = () => setView(t.dataset.view));
+let lb = null;
+function openLightbox(list, j) {
+  lb = {list, j};
+  $("lightbox").querySelector("img").src = list[j].src;
+  $("lightbox").querySelector(".cap").textContent =
+    `${list[j].cap}  (${j + 1}/${list.length})  ← → to browse, Esc to close`;
+  $("lightbox").style.display = "flex";
+}
+$("camImg").onclick = () => {
+  if (fr.list.length) openLightbox(fr.list.map(f => ({src: f.full, cap: `${f.local || f.utc} · ${f.dayType} · sun ${f.sunAz}°/${f.sunEl}°`})), fr.j);
+  else if (fr.fallback) openLightbox([{src: fr.fallback.src, cap: fr.fallback.f}], 0);
+};
+$("camPrev").onclick = () => showFrame(fr.j - 1);
+$("camNext").onclick = () => showFrame(fr.j + 1);
+function closeLightbox() { lb = null; $("lightbox").style.display = "none"; }
+$("lightbox").onclick = closeLightbox;
+
+// ---------- wiring ----------
+document.querySelectorAll(".flagbtns button").forEach(b => b.onclick = () => setFlag(b.dataset.flag));
+for (const id of ["az", "tol", "lat", "lng"]) $(id).addEventListener("input", () => { markDirty(); drawMap(); });
+for (const id of ["note", "source", "scope"]) $(id).addEventListener("input", markDirty);
+$("save").onclick = () => save(false);
+$("saveNext").onclick = () => save(true);
+$("usePipe").onclick = usePipeline;
+$("del").onclick = del;
+$("q").addEventListener("input", e => { st.q = e.target.value; refilter(); });
+$("statusSel").onchange = e => { st.status = e.target.value; refilter(); };
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+document.addEventListener("keydown", e => {
+  if (lb) {
+    if (e.key === "Escape") closeLightbox();
+    else if (e.key === "ArrowRight") openLightbox(lb.list, (lb.j + 1) % lb.list.length);
+    else if (e.key === "ArrowLeft") openLightbox(lb.list, (lb.j - 1 + lb.list.length) % lb.list.length);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); save(true); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(false); return; }
+  const tag = document.activeElement.tagName;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) { if (e.key === "Escape") document.activeElement.blur(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "j" || e.key === "ArrowDown") { e.preventDefault(); select(cur + 1); }
+  else if (k === "k" || e.key === "ArrowUp") { e.preventDefault(); select(cur - 1); }
+  else if (k === "1") setFlag("ok");
+  else if (k === "2") setFlag("wrong");
+  else if (k === "3") setFlag("unsure");
+  else if (k === "m") setView(VIEWS[(VIEWS.indexOf(curView) + 1) % VIEWS.length]);
+  else if (e.key === "[" || e.key === ",") showFrame(fr.j - 1);
+  else if (e.key === "]" || e.key === ".") showFrame(fr.j + 1);
+  else if (k === "n") { e.preventDefault(); $("note").focus(); }
+  else if (k === "/") { e.preventDefault(); $("q").focus(); }
+});
+
+(async function init() {
+  const [a, r] = await Promise.all([fetch("/api/items").then(x => x.json()), fetch("/api/reviews").then(x => x.json())]);
+  items = a.items; rows = r;
+  $("outdir").textContent = `${a.outputDir} → ${a.reviewFile}`;
+  buildChips();
+  setView(localStorage.getItem("hivisReviewView") || "split");
+  const [hc, he] = decodeURIComponent(location.hash.slice(1)).split("/");
+  refilter(undefined, true);
+  const hi = hc ? view.findIndex(it => it.camId === hc && (he === undefined || String(it.epoch) === he)) : -1;
+  if (view.length) select(Math.max(0, hi), true);
+})();
+</script>
+</body>
+</html>
