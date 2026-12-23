@@ -40,6 +40,10 @@ class Settings:
     min_interval_api: float = 0.25
     min_interval_s3: float = 0.0
     download_workers: int = 8
+    # Multiplies every per-host request interval (batch mode sets it to the number of worker
+    # processes, so the batch as a whole keeps to single-run rates).
+    throttle_scale: float = 1.0
+    progress: bool = True             # download progress bars (off in batch workers)
 
     # Sampling
     lookback_days: int = 365          # history window ending at the newest image

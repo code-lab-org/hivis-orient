@@ -122,6 +122,38 @@ def cmd_analyze(args, s: Settings):
         print(f"{len(failures)} failures -> {s.output_dir / 'failures.csv'}")
 
 
+def cmd_batch(args, s: Settings):
+    """Resumable multi-process run over a camera list or every eligible camera in the catalog."""
+    from .batch import BatchOptions, eligible_cameras, estimate_cost, free_gb, plan, run_batch
+    cams = _read_cams(args)
+    if not cams:
+        cat = s.data_dir / "catalog.parquet"
+        if args.refresh_catalog or not cat.exists():
+            cmd_catalog(args, s)
+        df = eligible_cameras(pd.read_parquet(cat), args.active_days, args.min_history_days,
+                              args.states.split(",") if args.states else None)
+        cams = df["camId"].tolist()
+        print(f"{len(cams)} eligible cameras in the catalog (images in the last {args.active_days} days, "
+              f"located, not hidden, not PTZ" + (f", >= {args.min_history_days} days of history" if
+                                                  args.min_history_days else "") + ")")
+    if args.limit and len(cams) > args.limit:
+        rng = np.random.default_rng(args.seed)
+        cams = sorted(rng.choice(cams, args.limit, replace=False).tolist())
+    if args.list:
+        Path(args.list).write_text("\n".join(cams) + "\n", encoding="utf-8")
+        print(f"camera list -> {args.list}")
+    todo, done, skipped = plan(cams, s, args.force, args.retry_failed)
+    cost = estimate_cost(len(todo), args.workers, args.keep_images)
+    print(f"to run: {len(todo)} (done {len(done)}, failed earlier {len(skipped)}); estimate with "
+          f"{args.workers} workers: ~{cost['hours']} h, ~{cost['disk_gb']} GB kept "
+          f"(+ ~{cost['peak_image_gb']} GB frames at a time); {free_gb(s.data_dir):.0f} GB free", flush=True)
+    if args.dry_run:
+        return
+    run_batch(cams, s, args.workers, BatchOptions(use_prior=not args.no_metadata_prior,
+                                                  make_plots=not args.no_plots, keep_images=args.keep_images),
+              force=args.force, retry_failed=args.retry_failed, min_free_gb=args.min_free_gb)
+
+
 def cmd_summarize(args, s: Settings):
     from .report.writer import summary_rows
     df = summary_rows(s.output_dir)
@@ -191,6 +223,25 @@ def main(argv=None):
             sp.add_argument("--no-plots", action="store_true")
             sp.add_argument("--no-dem", action="store_true",
                             help="skip E7 terrain-skyline matching (no 3DEP requests)")
+    sp = sub.add_parser("batch", help="resumable multi-process run (default: every eligible camera)")
+    sp.add_argument("cam_ids", nargs="*")
+    sp.add_argument("--cams", help="file with one camId per line (default: eligible catalog cameras)")
+    sp.add_argument("--workers", type=int, default=4, help="camera processes in parallel")
+    sp.add_argument("--limit", type=int, help="random subset of this many cameras (see --seed)")
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--states", help="comma-separated state codes, e.g. AK,HI")
+    sp.add_argument("--active-days", type=int, default=30, help="newest image at most this old")
+    sp.add_argument("--min-history-days", type=int, default=0, help="camera created at least this long ago")
+    sp.add_argument("--refresh-catalog", action="store_true", help="download the camera list again")
+    sp.add_argument("--list", help="write the selected camIds to this file")
+    sp.add_argument("--force", action="store_true", help="rerun cameras that already finished")
+    sp.add_argument("--retry-failed", action="store_true", help="rerun cameras that failed")
+    sp.add_argument("--keep-images", action="store_true", help="keep downloaded frames after each camera")
+    sp.add_argument("--min-free-gb", type=float, default=20.0, help="stop starting cameras below this free disk")
+    sp.add_argument("--dry-run", action="store_true", help="show the selection and estimates only")
+    sp.add_argument("--no-metadata-prior", action="store_true")
+    sp.add_argument("--no-plots", action="store_true")
+    sp.add_argument("--no-dem", action="store_true", help="skip E7 terrain-skyline matching")
     sub.add_parser("summarize", help="collect outputs into summary.csv")
     sub.add_parser("validate", help="compare estimates with directions stated in camDesc")
     args = p.parse_args(argv)
@@ -207,7 +258,8 @@ def main(argv=None):
         s.use_dem = False
     s.ensure()
     {"catalog": cmd_catalog, "pilot": cmd_pilot, "fetch": cmd_fetch, "analyze": cmd_analyze,
-     "run": cmd_analyze, "summarize": cmd_summarize, "validate": cmd_validate}[args.cmd](args, s)
+     "run": cmd_analyze, "batch": cmd_batch, "summarize": cmd_summarize,
+     "validate": cmd_validate}[args.cmd](args, s)
 
 
 if __name__ == "__main__":

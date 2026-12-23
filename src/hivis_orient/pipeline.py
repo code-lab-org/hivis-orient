@@ -78,9 +78,10 @@ def _median_images(frames: pd.DataFrame, n_groups: int = 3, per_group: int = 12)
 def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: bool = True,
                    refresh: bool = False, make_plots: bool = True) -> list[dict]:
     settings = (settings or Settings()).ensure()
-    http = Http(min_interval={"api.waterdata.usgs.gov": settings.min_interval_api,
-                              "archive-api.open-meteo.com": 0.5, "api.water.usgs.gov": 0.25,
-                              urlparse(S3_BASE).netloc: settings.min_interval_s3},
+    k = settings.throttle_scale
+    http = Http(min_interval={"api.waterdata.usgs.gov": settings.min_interval_api * k,
+                              "archive-api.open-meteo.com": 0.5 * k, "api.water.usgs.gov": 0.25 * k,
+                              urlparse(S3_BASE).netloc: settings.min_interval_s3 * k},
                 default_interval=0.0)
     nims = NimsClient(settings, http)
     cam = nims.camera(cam_id)

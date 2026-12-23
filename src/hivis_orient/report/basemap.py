@@ -24,7 +24,7 @@ def _tile_xy(lat: float, lon: float, z: int) -> tuple[float, float]:
 def imagery_patch(lat: float, lon: float, settings: Settings, half_m: float = 300.0,
                   z: int = 16, http: Http | None = None) -> tuple[np.ndarray, float, tuple[float, float]] | None:
     """Returns (rgb image, metres per pixel, (cx, cy) camera pixel) or None if unavailable."""
-    http = http or Http()
+    http = http or Http(default_interval=0.2 * settings.throttle_scale)
     cache = settings.cache_dir / "tiles"
     x, y = _tile_xy(lat, lon, z)
     mpp = 156543.03392 * math.cos(math.radians(lat)) / 2 ** z

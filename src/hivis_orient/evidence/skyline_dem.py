@@ -289,15 +289,17 @@ def _geometry(ctx: Context, calib) -> SkyGeom:
 def terrain_horizon(lat: float, lon: float, settings) -> Horizon:
     s = settings
     return _terrain_horizon(lat, lon, s.dem_dir, s.dem_near_radius_m, s.dem_radius_m, s.camera_height_m,
-                            s.dem_min_dist_m)
+                            s.dem_min_dist_m, s.throttle_scale)
 
 
 @lru_cache(maxsize=1)      # every view epoch of a camera sees the same terrain
 def _terrain_horizon(lat: float, lon: float, dem_dir: Path, near_radius_m: float, radius_m: float,
-                     camera_height_m: float, min_dist_m: float) -> Horizon:
+                     camera_height_m: float, min_dist_m: float, throttle_scale: float = 1.0) -> Horizon:
     from ..api.dem import fetch_dem, grid_bearing_of_north, to_utm
-    near = fetch_dem(lat, lon, near_radius_m, 1000, dem_dir)
-    far = fetch_dem(lat, lon, radius_m, 1250, dem_dir)
+    from ..api.http import Http
+    http = Http(default_interval=0.5 * throttle_scale)
+    near = fetch_dem(lat, lon, near_radius_m, 1000, dem_dir, http)
+    far = fetch_dem(lat, lon, radius_m, 1250, dem_dir, http)
     x, y = to_utm(lat, lon, near.epsg)
     z_ground = float(near.sample(np.array([x]), np.array([y]))[0])
     if not np.isfinite(z_ground):

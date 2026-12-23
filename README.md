@@ -34,7 +34,7 @@ In a conda environment on Windows, install PyTorch from **conda-forge**, not pip
 hivis-orient catalog                     # camera list -> data/catalog.{parquet,csv}
 hivis-orient pilot --n 25                # stratified pilot set -> pilot_cameras.txt
 hivis-orient analyze IL_Lick_Creek_near_Woodside
-hivis-orient run --cams pilot_cameras.txt                      # batch
+hivis-orient run --cams pilot_cameras.txt                      # serial run over a list
 hivis-orient --output-dir outputs_noprior run --cams pilot_cameras.txt --no-metadata-prior
 hivis-orient --output-dir outputs_noprior validate             # vs directions stated in camDesc
 hivis-orient summarize
@@ -42,6 +42,20 @@ hivis-orient run --cams terrain_cameras.txt --no-dem           # skip E7 (no 3DE
 ```
 
 `terrain_cameras.txt` lists mountain and volcano cameras with sky in view, used to exercise E7.
+
+### Batch runs over the network
+
+```bash
+hivis-orient --output-dir outputs_all batch --dry-run          # selection, time and disk estimate
+hivis-orient --output-dir outputs_all batch --workers 4        # every eligible camera; resumable
+hivis-orient --output-dir outputs_all batch --retry-failed     # rerun only the failures
+hivis-orient batch --states AK,HI --limit 20 --workers 2       # a random subset of some states
+```
+
+- **Selection.** Without `--cams`, `batch` takes every *eligible* camera in the catalog: newest image at most `--active-days` (30) old, located, not hidden, and not pan-tilt-zoom (a moving view has no fixed orientation). `--min-history-days`, `--states` and `--limit` narrow it.
+- **Workers.** Each camera runs in one of `--workers` processes, and models load once per process. `--workers 1` runs in the main process. Request intervals are multiplied by the number of workers and S3 download threads are divided among them, so the batch as a whole sends requests no faster than a single run.
+- **Resuming.** Each camera writes `<output>/<camId>/_status.json` (`ok` or `failed`, with the error, duration and package version) and a `run.log`. A rerun skips finished cameras; `--force` reruns them and `--retry-failed` reruns failures. `batch_status.csv` and `summary.csv` are rewritten at the end, also after Ctrl-C.
+- **Disk.** A camera's downloaded frames are deleted once it finishes (`--keep-images` keeps them). The frame manifest stays, so a rerun fetches the same frames. DEM grids and map tiles are kept. No new camera starts while free space on the data drive is below `--min-free-gb` (20).
 
 Global options:
 

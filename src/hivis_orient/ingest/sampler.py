@@ -149,7 +149,7 @@ def fetch_camera(cam: dict, settings: Settings, nims: NimsClient | None = None,
         mp.parent.mkdir(parents=True, exist_ok=True)
         man.to_parquet(mp, index=False)
     items = [(image_url(r.camId, r.filename, r.variant), Path(r.path)) for r in man.itertuples()]
-    errs = download_many(http, items, workers=settings.download_workers)
+    errs = download_many(http, items, workers=settings.download_workers, progress=settings.progress)
     if errs:
         log.warning("%s: %d downloads failed", cam["camId"], len(errs))
     man["available"] = [(Path(p).exists() and Path(p).stat().st_size > 0) for p in man["path"]]
