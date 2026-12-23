@@ -6,6 +6,16 @@ NIMS/HIVIS metadata gives each camera's location, timezone and a free-text descr
 
 ## Install
 
+With a plain virtual environment (pip only):
+
+```bash
+python -m venv .venv
+.venv/Scripts/activate                       # Windows; use .venv/bin/activate elsewhere
+pip install -e ".[dl,dev]"                   # drop dl for the core pipeline only
+```
+
+Or with conda:
+
 ```bash
 conda env create -f environment.yml          # core: numpy/scipy/opencv/pvlib/...
 conda activate hivis-meta
@@ -14,7 +24,7 @@ conda install -c conda-forge "pytorch=*=cpu*" torchvision
 pip install transformers "geocalib @ git+https://github.com/cvg/GeoCalib.git"
 ```
 
-On Windows, install PyTorch from **conda-forge**, not pip. The pip wheel conflicts with conda-forge's OpenMP/MKL DLLs (`DLL load failed while importing _C`). Without the extras, the pipeline still runs: it falls back to a heuristic sky mask, a vertical-vanishing-point gravity estimate, and default priors.
+In a conda environment on Windows, install PyTorch from **conda-forge**, not pip. The pip wheel conflicts with conda-forge's OpenMP/MKL DLLs (`DLL load failed while importing _C`). A plain venv doesn't have this problem. The `dl` extra is optional: without it, the pipeline still runs, falling back to a heuristic sky mask, a vertical-vanishing-point gravity estimate and default priors.
 
 ## Usage
 
