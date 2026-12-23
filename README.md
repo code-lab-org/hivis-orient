@@ -91,6 +91,7 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
    - The image skyline is the lower edge of the sky region in each column, passing through the overlay boxes but never ending on one.
    - Yaw only adds a constant to the azimuth of every skyline ray, so the match is a 1-D circular search. Pitch is profiled as an elevation offset. Roll, HFOV and k1 are marginalised over prior samples: tight ones from the sun/glint calibration when it was accepted (E7 runs after it), otherwise broad ones around E6.
    - The likelihood is one-sided. Trees, bridges and buildings may sit anywhere above the bare-earth horizon at no cost, while terrain poking into the sky is penalised.
+   - A match is used only if the terrain horizon in the fitted view has at least 2° of relief. Smaller bumps are comparable to the 0.3–0.5° residual floor; tree lines over low bluffs fit them in several directions.
    - Columns are tempered to one independent column per 5° of skyline. If yaws more than 15° apart fit within 3 nats of each other, the module reports "ambiguous skyline" and is not used. This is common for gentle skylines when HFOV and pitch are unknown.
 5. **Calibration** (`fusion/calibrate.py`):
    - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals, with weak priors from E6. A radial distortion term `k1` is added once there are 20 or more inliers.

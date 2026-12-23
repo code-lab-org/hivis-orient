@@ -50,6 +50,8 @@ FIT_OK_MARGIN = 6.0        # nats: for the "terrain skyline matched" verdict
 MAX_COLUMNS = 120
 MIN_COLUMNS = 30
 MIN_RELIEF_DEG = 1.0       # terrain horizon flatter than this (in any view-wide window) carries no yaw
+USE_RELIEF_DEG = 2.0       # relief within the fitted view needed to use the match: several times the
+                           # 0.3-0.5 deg residual floor, so tree lines over low bluffs do not count
 K1_UNCALIBRATED = (0.0, -0.18)   # pilot sun calibrations gave k1 -0.12 .. -0.26 for HIVIS lenses
 
 
@@ -161,7 +163,7 @@ class SkylineMatch:
     @property
     def fit_ok(self) -> bool:
         return (self.matched_frac >= 0.5 and self.violated_frac <= 0.1 and self.n_columns >= 40
-                and self.relief_in_view >= 1.5 and self.peak_margin >= FIT_OK_MARGIN)
+                and self.relief_in_view >= USE_RELIEF_DEG and self.peak_margin >= FIT_OK_MARGIN)
 
     def params(self) -> dict:
         return {"skyline_yaw_deg": round(self.yaw, 2), "skyline_pitch_deg": round(self.pitch, 2),
@@ -284,7 +286,7 @@ def run(ctx: Context, calib=None) -> Evidence:
     diag.update({"fit": sm, "analysis_size": (w, h)})
     params = sm.params() | {"relief_max_deg": round(relief_max, 2),
                             "geometry_from": diag["geometry"]}
-    if sm.matched_frac < 0.3 or sm.relief_in_view < MIN_RELIEF_DEG:
+    if sm.matched_frac < 0.3 or sm.relief_in_view < USE_RELIEF_DEG:
         return Evidence(NAME, True, None, params=params, diagnostics=diag,
                         note="skyline mostly non-terrain (trees/structures) or flat in view; not used")
     if sm.peak_margin < MIN_PEAK_MARGIN:

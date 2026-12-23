@@ -142,6 +142,9 @@ def _fit(A: _ObsArrays, sel: np.ndarray, x0, W, H, prior: GeometryPrior, fit_k1:
     def resid(x):
         cam = _camera(x, W, H)
         r = (cam.pixel_rays(uv) - d) / sig
+        # pixels past the lens fold (k1 < 0) have no ray: charge the largest possible
+        # unit-vector difference (2) so the solver stays finite and moves away from the fold
+        r = np.where(np.isfinite(r), r, 2.0 / sig)
         pri = np.array([(x[1] - prior.pitch) / max(prior.pitch_sd, 1e-3),
                         (x[2] - prior.roll) / max(prior.roll_sd, 1e-3),
                         (x[3] - lf0) / max(lf_sd, 1e-3),
