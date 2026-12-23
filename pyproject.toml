@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hivis-orient"
+version = "0.1.0"
+description = "Recover view orientation (azimuth, elevation, roll, field of view) of USGS HIVIS cameras from metadata and historical imagery."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy",
+  "scipy",
+  "pandas",
+  "pyarrow",
+  "scikit-image",
+  "pvlib",
+  "shapely",
+  "pyproj",
+  "requests",
+  "matplotlib",
+  "pillow",
+  "pyyaml",
+  "tqdm",
+]
+
+[project.optional-dependencies]
+dl = ["torch", "transformers", "geocalib @ git+https://github.com/cvg/GeoCalib.git"]
+dem = ["py3dep"]
+dev = ["pytest"]
+
+[project.scripts]
+hivis-orient = "hivis_orient.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

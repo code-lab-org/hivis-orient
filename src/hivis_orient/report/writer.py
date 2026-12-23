@@ -1,0 +1,68 @@
+"""JSON / CSV output helpers."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+def _default(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        return None if not np.isfinite(o) else float(o)
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (pd.Timestamp,)):
+        return o.isoformat()
+    if hasattr(o, "isoformat"):
+        return o.isoformat()
+    return str(o)
+
+
+def _clean(o):
+    if isinstance(o, float) and not np.isfinite(o):
+        return None
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    return o
+
+
+def write_json(path: Path, data: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(_clean(data), f, indent=2, default=_default)
+    return path
+
+
+def summary_rows(output_dir: Path) -> pd.DataFrame:
+    rows = []
+    for p in sorted(Path(output_dir).glob("*/epoch*/orientation.json")):
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        est = d.get("estimate", {})
+        e1 = d.get("evidence", {}).get("E1_metadata_prior", {})
+        stream = [x["azimuth"] for x in e1.get("directives", []) or []
+                  if x.get("kind") in ("downstream", "upstream")]
+        rows.append({
+            "camId": d["camera"]["camId"],
+            "epoch": d["epoch"]["index"],
+            "epoch_start": d["epoch"]["start"],
+            "epoch_end": d["epoch"]["end"],
+            "lat": d["camera"]["lat"],
+            "lng": d["camera"]["lng"],
+            **{k: est.get(k) for k in ("azimuth_deg", "azimuth_sd_deg", "elevation_deg", "elevation_sd_deg",
+                                       "roll_deg", "hfov_deg", "hfov_sd_deg", "confidence", "geometry_source")},
+            "azimuth_ci95_lo": (est.get("azimuth_ci95_deg") or [None, None])[0],
+            "azimuth_ci95_hi": (est.get("azimuth_ci95_deg") or [None, None])[1],
+            "stated_azimuth_deg": d.get("validation", {}).get("stated_azimuth_deg"),
+            "stream_azimuth_deg": stream[0] if stream else None,
+            "metadata_prior_used": d.get("run", {}).get("use_metadata_prior"),
+            "flags": " | ".join(est.get("flags", [])),
+            "n_frames": d["epoch"].get("n_frames"),
+        })
+    return pd.DataFrame(rows)

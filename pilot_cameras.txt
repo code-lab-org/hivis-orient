@@ -1,0 +1,25 @@
+KS_Big_Blue_R_nr_Manhattan  # KS | stated cardinal direction (validation proxy) | Big Blue River nr Manhattan, KS viewing downstream (east)
+NE_Platte_River_near_Grand_Island  # NE | stated cardinal direction (validation proxy) | Platte River near Grand Island, Nebr.- viewing upstream (southwest)
+NE_Platte_River_near_Ashland  # NE | stated cardinal direction (validation proxy) | Platte River near Ashland, Nebr.- viewing downstream (south)
+NE_Platte_River_near_Duncan  # NE | stated cardinal direction (validation proxy) | Platte River near Duncan, Nebr.- viewing upstream (west)
+NE_Platte_River_near_Fremont  # NE | stated cardinal direction (validation proxy) | Platte River near Fremont, NE- viewing upstream (northwest)
+NE_Platte_River_at_North_Bend  # NE | stated cardinal direction (validation proxy) | Platte River at North Bend, NE- viewing upstream (north)
+NE_Missouri_R_at_Cottonwood_Cove_Marina_nr_Blair  # NE | stated cardinal direction (validation proxy) | Missouri R at Cottonwood Cove Marina nr Blair, NE-viewing upstream (no
+MI_Detroit_River_at_Fort_Wayne_at_Detroit  # MI | stated cardinal direction (validation proxy) | Detroit River at Fort Wayne at Detroit, MI - Looking north at river co
+WI_Green_Bay_Oil_Depot  # WI | stated cardinal direction (validation proxy) | Oil Depot on Fox River in Green Bay, WI - Camera points north which is
+MN_Thief_River_near_Thief_River_Falls  # MN | stated cardinal direction (validation proxy) | Thief River near Thief River Falls, MN looking east/southeast. SL3/SW 
+TX_Cottonwood_Ck_at_E_Beltline_Rd_nr_Wilmer  # TX | up/downstream phrase | Looking across the upstream cross section.
+CA_Sacramento_River_at_Freeport  # CA | up/downstream phrase | Looking downstream from Freeport Bridge West Fender
+NE_Platte_River_near_Schuyler  # NE | up/downstream phrase | Platte River near Schuyler, NE- viewing upstream (west)
+MN_Minnesota_River_near_Jordan_UPSTREAM  # MN | up/downstream phrase | Minnesota River near Jordan, MN UPSTREAM
+AK_WILLOW_C_NR_WILLOW_AK  # AK | up/downstream phrase | Downstream view.
+NM_Rio_Ruidoso_at_Hollywood  # NM | western relief / sky | Rio Ruidoso at Hollywood, NM
+CA_Nemeth_Slough_nr_Courtland  # CA | western relief / sky | Nemeth Slough nr Courtland, CA
+ID_Portneuf_River_at_Pocatello  # ID | western relief / sky | Portneuf River at Pocatello, ID
+ID_South_Fork_Coeur_d_Alene_River_above_Placer_Creek_at_Wallace  # ID | western relief / sky | South Fork Coeur d'Alene River above Placer Creek at Wallace, ID
+AK_Tanana_River_at_Nenana  # AK | western relief / sky | Parks Highway Bridge 202 over the Tanana River.
+PR_Isla_Verde_Camera_1  # PR | random (latitude-stratified) | CoastCam - Isla Verde, PR - Camera 1
+NJ_North_Branch_Rancocas_Creek_at_Pemberton  # NJ | random (latitude-stratified) | North Branch Rancocas Creek at Pemberton
+WI_Geneva_Lake_at_Lake_Geneva_New  # WI | random (latitude-stratified) | geneva -- new gage 4/10/26 --
+WI_Wetland_Outlet_nr_Ogdensburg  # WI | random (latitude-stratified) | Wetland Outlet near Ogdensburg, WI - Waupaca Wetland Outlet Agridrain 
+AK_Salcha_River_near_Salchaket  # AK | random (latitude-stratified) | Salcha River near Salchaket, Bridge 527 Richardson Highway

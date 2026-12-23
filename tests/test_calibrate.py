@@ -1,0 +1,97 @@
+"""Synthetic sun/glint observations through a known camera must be recovered."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from hivis_orient.evidence.base import GeometryPrior
+from hivis_orient.fusion.calibrate import build_observations, calibrate
+from hivis_orient.geometry.camera import Camera
+from hivis_orient.geometry.sun import sun_position
+
+LAT, LON = 39.7, -105.0
+
+
+def synth(cam: Camera, glint: bool, noise_px=1.0, n_out=8, seed=0):
+    rng = np.random.default_rng(seed)
+    days = ["2024-03-20", "2024-05-01", "2024-06-21", "2024-09-01", "2024-12-21"]
+    t = pd.DatetimeIndex(np.concatenate([pd.date_range(f"{d} 11:00", f"{d} 23:59", freq="15min", tz="UTC")
+                                         for d in days]))
+    sp = sun_position(t, LAT, LON)
+    sp = sp[sp.sun_el > 0]
+    sign = -1 if glint else 1
+    uv, fr = cam.project_azel(sp.sun_az.to_numpy(), sign * sp.sun_el.to_numpy())
+    vis = cam.in_view(uv, fr)
+    rows = []
+    for (ti, r), (u, v), ok in zip(sp.iterrows(), uv, vis):
+        if ok:
+            rows.append({"frame": len(rows), "time": ti, "sun_az": r.sun_az, "sun_el": r.sun_el,
+                         "kind": "glint" if glint else "sun",
+                         "u": u + rng.normal(0, noise_px), "v": v + rng.normal(0, noise_px)})
+    for k in range(n_out):  # false positives (bright clouds, reflections)
+        r = sp.iloc[rng.integers(len(sp))]
+        rows.append({"frame": 1000 + k, "time": r.name, "sun_az": r.sun_az, "sun_el": r.sun_el,
+                     "kind": "unknown", "u": rng.uniform(0, cam.width), "v": rng.uniform(0, cam.height)})
+    return pd.DataFrame(rows)
+
+
+PRIOR = GeometryPrior(-10, 15, 0, 3, 75, 20)
+
+
+@pytest.mark.parametrize("yaw,pitch,roll,hfov", [(180, 5, 1.5, 70), (120, -8, -2, 95), (235, 10, 0.5, 55)])
+def test_sun_calibration_recovers_camera(yaw, pitch, roll, hfov):
+    truth = Camera.from_hfov(yaw, pitch, roll, hfov, 720, 540)
+    det = synth(truth, glint=False)
+    assert (det.kind == "sun").sum() >= 5
+    res = calibrate(build_observations(det), 720, 540, PRIOR)
+    assert res.accepted, res.reason
+    c = res.camera
+    assert abs((c.yaw - yaw + 180) % 360 - 180) < 1.0
+    assert abs(c.pitch - pitch) < 1.0
+    assert abs(c.roll - roll) < 1.0
+    assert abs(c.hfov - hfov) < 3.0
+
+
+def test_glint_calibration_recovers_downward_camera():
+    truth = Camera.from_hfov(170, -25, 0.0, 85, 720, 540)
+    det = synth(truth, glint=True, noise_px=3.0)
+    assert (det.kind == "glint").sum() >= 5
+    res = calibrate(build_observations(det), 720, 540, PRIOR)
+    assert res.accepted, res.reason
+    assert abs((res.camera.yaw - 170 + 180) % 360 - 180) < 2.0
+    assert abs(res.camera.pitch + 25) < 2.0
+
+
+def test_outliers_only_is_rejected():
+    rng = np.random.default_rng(3)
+    t = pd.date_range("2024-06-21 14:00", periods=30, freq="20min", tz="UTC")
+    sp = sun_position(t, LAT, LON)
+    det = pd.DataFrame({"frame": range(30), "time": t, "sun_az": sp.sun_az, "sun_el": sp.sun_el,
+                        "kind": "unknown", "u": rng.uniform(0, 720, 30), "v": rng.uniform(0, 540, 30)})
+    res = calibrate(build_observations(det), 720, 540, PRIOR)
+    assert not res.accepted
+
+
+def test_calibration_with_barrel_distortion():
+    truth = Camera.from_hfov(200, -5, 1.0, 95, 720, 540, k1=-0.15)
+    det = synth(truth, glint=False, noise_px=1.0)
+    det2 = synth(truth, glint=True, noise_px=2.0, n_out=0, seed=1)
+    det2["frame"] += 5000
+    res = calibrate(build_observations(det, det2), 720, 540, PRIOR)
+    assert res.accepted, res.reason
+    assert abs((res.camera.yaw - 200 + 180) % 360 - 180) < 1.5
+    assert abs(res.camera.pitch + 5) < 1.5
+    assert res.rms_deg < 0.6
+
+
+def test_many_random_detections_over_many_days_rejected():
+    rng = np.random.default_rng(7)
+    days = pd.date_range("2024-03-01", periods=10, freq="20D", tz="UTC")
+    t = pd.DatetimeIndex(np.concatenate([pd.date_range(d + pd.Timedelta(hours=14), periods=15, freq="40min")
+                                         for d in days]))
+    sp = sun_position(t, LAT, LON)
+    n = len(t)
+    det = pd.DataFrame({"frame": range(n), "time": t, "sun_az": sp.sun_az.to_numpy(),
+                        "sun_el": sp.sun_el.to_numpy(), "kind": rng.choice(["sun", "glint", "unknown"], n),
+                        "u": rng.uniform(0, 720, n), "v": rng.uniform(0, 540, n)})
+    res = calibrate(build_observations(det), 720, 540, PRIOR)
+    assert not res.accepted, res.to_dict()

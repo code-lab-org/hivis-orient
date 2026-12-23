@@ -1,0 +1,134 @@
+# hivis-orient
+
+Recovers the **view orientation** of USGS HIVIS hydrologic cameras: azimuth (yaw), elevation (pitch), roll, and horizontal field of view (HFOV). It combines camera metadata with an analysis of the historical imagery: the sun, sun glint, shadows, and scene geometry.
+
+NIMS/HIVIS metadata gives each camera's location, timezone and a free-text description, but no orientation. This pipeline pulls each camera's metadata and a sample of clear-sky (and some overcast) historical frames from public USGS sources. Several independent evidence modules then each produce a likelihood over azimuth or a direct geometric fit. Their results are combined into an estimate with credible intervals, a confidence class and a breakdown by evidence source.
+
+## Install
+
+```bash
+conda env create -f environment.yml          # core: numpy/scipy/opencv/pvlib/...
+conda activate hivis-meta
+# optional deep-learning extras (sky/water segmentation, GeoCalib gravity + FOV):
+conda install -c conda-forge "pytorch=*=cpu*" torchvision
+pip install transformers "geocalib @ git+https://github.com/cvg/GeoCalib.git"
+```
+
+On Windows, install PyTorch from **conda-forge**, not pip. The pip wheel conflicts with conda-forge's OpenMP/MKL DLLs (`DLL load failed while importing _C`). Without the extras, the pipeline still runs: it falls back to a heuristic sky mask, a vertical-vanishing-point gravity estimate, and default priors.
+
+## Usage
+
+`hivis-orient` and `python -m hivis_orient` are equivalent. Use the latter if policy blocks the console-script `.exe` on Windows.
+
+```bash
+hivis-orient catalog                     # camera list -> data/catalog.{parquet,csv}
+hivis-orient pilot --n 25                # stratified pilot set -> pilot_cameras.txt
+hivis-orient analyze IL_Lick_Creek_near_Woodside
+hivis-orient run --cams pilot_cameras.txt                      # batch
+hivis-orient --output-dir outputs_noprior run --cams pilot_cameras.txt --no-metadata-prior
+hivis-orient --output-dir outputs_noprior validate             # vs directions stated in camDesc
+hivis-orient summarize
+```
+
+Global options:
+
+- `--data-dir` (default `./data`, the download cache)
+- `--output-dir` (default `./outputs`)
+- `--lookback-days` (default 365)
+- `-v` (verbose logging)
+
+The optional `WATERDATA_API_KEY` environment variable takes an api.data.gov key for higher NIMS rate limits. The pipeline works without one.
+
+## Data sources (public, no credentials)
+
+| Source | Use |
+|---|---|
+| NIMS API `https://api.waterdata.usgs.gov/nims/v0/` (`cameras`, `listFiles`) | camera metadata; image filenames per time window (UTC in the filename) |
+| S3 `https://usgs-nims-images.s3.amazonaws.com/{overlay,720,thumbnail}/{camId}/` | images (720p used by default) |
+| NLDI `https://api.water.usgs.gov/nldi/` | NHD flowlines at the gauge, giving the local downstream flow bearing |
+| Open-Meteo archive (ERA5) | hourly cloud cover, used to pick clear and overcast days |
+| USGS National Map `USGSImageryOnly` tiles | orthoimagery for the field-of-view map |
+
+All requests are cached under `data/`, throttled, and sent with a generic User-Agent.
+
+## Pipeline
+
+1. **Sampling** (`ingest/sampler.py`): about 2 clearest days per month and about 1 overcast day per season within the lookback window, ranked by Open-Meteo cloud cover and direct-radiation fraction. All daylight frames on those days are used, at ≥10 min spacing.
+2. **View epochs** (`ingest/epochs.py`): per-day median images are aligned with ORB + RANSAC similarity transforms. A shift >2% of the width, rotation >1° or scale change >2% starts a new epoch (camera bumped or re-aimed). A changed image size also starts one. Each epoch is analysed separately.
+3. **Preprocessing**:
+   - a mask for the burned-in overlay and logo
+   - a mask for statically saturated pixels
+   - sky and water masks (SegFormer-B2 ADE20K, majority vote over median images)
+   - an intrinsic-image shading ratio `log(I_t / g_t / Ref)` and per-frame shadow fraction
+4. **Evidence modules**:
+
+| ID | Module | Constrains | Idea |
+|---|---|---|---|
+| E1 | `metadata_prior` | yaw (prior) | Phrases in `camDesc` (cardinal / up- or downstream / bank) combined with the NHD flow bearing, as von Mises priors |
+| E2 | `sun_detect` | yaw, pitch, roll, f | Saturated blobs with bloom in the sky, matched to the solar ephemeris (NREL SPA via pvlib). Bright spots that stay put while the sun moves are discarded |
+| E3 | `glint` | yaw, pitch, roll, f | Specular glitter on water, at the mirrored sun direction (az, −el) |
+| E4 | `illumination_stats` | yaw | Sky saturation peaks when the sun is near the optical axis; visible-shadow fraction (from a per-day lit reference) is highest when back-lit and lowest when the sun is behind the camera |
+| E5 | `shadow_vp` | yaw (≈180° ambiguity) | LSD on shading-ratio images. Shadows of vertical objects meet at the vanishing point of the anti-solar azimuth |
+| E6 | `gravity` | pitch, roll, HFOV | GeoCalib (ECCV 2024), with a cross-check from the vertical vanishing point |
+| E7 | `skyline_dem` | all | 3DEP skyline matching. **Phase 4, not implemented yet** |
+
+5. **Calibration** (`fusion/calibrate.py`):
+   - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals, with weak priors from E6. A radial distortion term `k1` is added once there are 20 or more inliers.
+   - Acceptance needs consistency (enough inliers, several days, a spread of solar azimuths, a small RMS) **and** a permutation null test. Detections are randomly re-paired with other detections' sun positions and the fit is re-run 5 times. The real inlier count must be at least 1.5× and at least 4 more than the best shuffled count. This rejects static highlights, clouds and glitter, which fit equally well after shuffling.
+6. **Fusion** (`fusion/posterior.py`):
+   - Sums the yaw log-likelihoods on a 1° grid, and adds the calibration term (sd ≥ 1°) when that fit is accepted.
+   - Before summing, the statistical modules are convolved with a systematic-error kernel (E5 8°, E4 20°). After tempering for temporal autocorrelation, this stops large frame counts from producing falsely narrow intervals.
+   - Confidence classes:
+     - **A**: the sun/glint geometric calibration was accepted. A marginal fit, with fewer than twice the permutation-null inliers, also needs an image cue that agrees within 30°; otherwise it is reported as B and flagged.
+     - **B**: two or more informative image cues agree with the result, and the 95% interval is ≤ 120° wide.
+     - **C**: weak or ambiguous image evidence.
+
+## Outputs
+
+`outputs/{camId}/epoch{k}/`:
+
+- `orientation.json`: the estimate (azimuth with 68%/95% arcs, elevation, roll and HFOV with standard deviations, confidence, flags), the full camera model, per-module summaries and agreement with the final result, and validation fields.
+- `yaw_evidence.png`: compass plot of each module's likelihood and the fused posterior.
+- `sun_track_overlay.png`: predicted sun and glint tracks (solstices and equinox), horizon line and compass ticks on a median frame. This is a quick visual check.
+- `illumination_stats.png`: glare and shadow features against sun azimuth relative to the view.
+- `fov_map.png`: view wedge and 95% interval on USGS orthoimagery, with the NHD downstream bearing.
+- `masks.png`, `sun_glint_inliers.csv`.
+
+`outputs/summary.csv` has one row per camera and epoch. `validation.csv` is written by `validate`.
+
+## Conventions
+
+- Azimuth is in degrees clockwise from **true** north.
+- Elevation is positive when the camera looks up.
+- Positive roll means the image content appears rotated clockwise.
+- HFOV is the full horizontal angle of the pinhole model, with the principal point at the image centre.
+
+## Tests
+
+```bash
+pytest -q
+```
+
+The tests cover:
+
+- camera-model round trips
+- synthetic sun and glint calibration with outliers and barrel distortion (must recover the camera within 1–1.5° and 3° HFOV)
+- rejection of random detections spread over many days (the permutation null test)
+- the static-highlight filter, and view-epoch splitting (only on confident view changes)
+- synthetic pole-shadow vanishing points
+- the description parser
+
+## Validation (pilot)
+
+There is no surveyed ground truth. `validate` compares estimates made **without** the metadata prior against two coarse proxies:
+- a cardinal direction stated in `camDesc`
+- an up/downstream phrase combined with the NHD flow bearing
+
+Both proxies are noisy. On the pilot, several of them were shown to be wrong by visual checks: some descriptions say "north" for cameras that look across a north-flowing river. Treat a class-A disagreement as a prompt for a visual check, using `sun_track_overlay.png` and `fov_map.png`, rather than as an error.
+
+## Limitations
+
+- The E4 and E5 statistics are tempered to account for temporal autocorrelation, but their intervals are approximate. Treat class B/C intervals as indicative.
+- Glint assumes horizontal, reasonably calm water. Sun detection needs the sun, or its glint, to be in frame at some time of year.
+- GeoCalib's uncertainties are floored (pitch ≥3°, roll ≥1°, HFOV ≥10°) because HIVIS scenes are out of its training domain.
+- The camera coordinates in NIMS are sometimes the gauge's coordinates. The weak "river in view" prior is therefore used only when the camera is 25–1000 m from the flowline.

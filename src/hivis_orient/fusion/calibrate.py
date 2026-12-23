@@ -1,0 +1,243 @@
+"""Robust camera calibration from sun / glint observations.
+
+Each observation pairs a pixel (u, v) with a known world direction: the sun
+(az, el) or, for glint, its mirror (az, -el). 'unknown' detections may be either; the
+better-fitting interpretation is used. Parameters: yaw, pitch, roll, log f.
+RANSAC (single-observation hypotheses over a focal-length sweep) finds a consistent
+subset; scipy least_squares with a soft-L1 loss and weak Gaussian priors refines it.
+Residuals are angular (unit-vector differences, ~radians) so points behind the camera
+remain well behaved.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import least_squares
+
+from ..evidence.base import GeometryPrior
+from ..geometry.camera import Camera, enu_dir, focal_from_hfov
+
+SIGMA_DEG = {"sun": 0.4, "glint": 1.2, "unknown": 0.8}
+
+
+@dataclass
+class CalibResult:
+    accepted: bool
+    camera: Camera | None
+    sd: dict = field(default_factory=dict)          # yaw, pitch, roll, hfov standard deviations
+    n_obs: int = 0
+    n_inliers: int = 0
+    rms_deg: float = float("nan")
+    inliers: pd.DataFrame | None = None
+    reason: str = ""
+    null_max_inliers: int | None = None
+
+    def to_dict(self) -> dict:
+        d = {"accepted": self.accepted, "n_obs": self.n_obs, "n_inliers": self.n_inliers,
+             "null_max_inliers": self.null_max_inliers,
+             "rms_deg": self.rms_deg, "reason": self.reason, "sd": self.sd}
+        if self.camera is not None:
+            d["camera"] = self.camera.to_dict()
+        return d
+
+
+def build_observations(*frames: pd.DataFrame) -> pd.DataFrame:
+    """Combine detection tables into rows with target directions. 'unknown' -> two rows."""
+    rows = []
+    for df in frames:
+        if df is None or df.empty:
+            continue
+        for r in df.itertuples():
+            kinds = ["sun", "glint"] if r.kind == "unknown" else [r.kind]
+            for k in kinds:
+                el = r.sun_el if k == "sun" else -r.sun_el
+                rows.append({"u": r.u, "v": r.v, "t_az": r.sun_az, "t_el": el, "kind": k,
+                             "s_az": r.sun_az, "s_el": r.sun_el,
+                             "src_kind": r.kind, "group": f"{r.kind}:{r.frame}:{r.u:.1f}",
+                             "time": r.time, "sigma_deg": SIGMA_DEG[r.kind if r.kind != "unknown" else "unknown"]})
+    return pd.DataFrame(rows)
+
+
+K1_BOUNDS = (-0.35, 0.15)
+K1_PRIOR_SD = 0.08
+MIN_INLIERS_K1 = 20
+
+
+def _camera(x, W, H) -> Camera:
+    return Camera(float(x[0]), float(x[1]), float(x[2]), float(np.exp(x[3])), W, H,
+                  k1=float(x[4]) if len(x) > 4 else 0.0)
+
+
+def angular_errors(cam: Camera, obs: pd.DataFrame) -> np.ndarray:
+    rays = cam.pixel_rays(obs[["u", "v"]].to_numpy())
+    d = enu_dir(obs["t_az"].to_numpy(), obs["t_el"].to_numpy())
+    return np.degrees(np.arccos(np.clip((rays * d).sum(axis=1), -1, 1)))
+
+
+def _best_per_group(obs: pd.DataFrame, err: np.ndarray, tol: float) -> np.ndarray:
+    """Inlier mask allowing at most one interpretation per detection group."""
+    inl = err < tol
+    if obs["group"].duplicated().any():
+        e = pd.Series(np.where(inl, err, np.inf), index=obs.index)
+        best = e.groupby(obs["group"]).transform("min")
+        inl &= (e == best).to_numpy()
+    return inl
+
+
+def _fit(obs: pd.DataFrame, x0, W, H, prior: GeometryPrior, fit_k1: bool = False):
+    """Robust fit of (yaw, pitch, roll, log f, k1); k1 is held at 0 unless fit_k1."""
+    uv = obs[["u", "v"]].to_numpy()
+    d = enu_dir(obs["t_az"].to_numpy(), obs["t_el"].to_numpy())
+    sig = np.radians(obs["sigma_deg"].to_numpy())[:, None]
+    lf0 = np.log(focal_from_hfov(prior.hfov, W))
+    lf_sd = abs(np.log(focal_from_hfov(max(prior.hfov - prior.hfov_sd, 5), W)) - lf0)
+
+    def resid(x):
+        cam = _camera(x, W, H)
+        r = (cam.pixel_rays(uv) - d) / sig
+        pri = np.array([(x[1] - prior.pitch) / max(prior.pitch_sd, 1e-3),
+                        (x[2] - prior.roll) / max(prior.roll_sd, 1e-3),
+                        (x[3] - lf0) / max(lf_sd, 1e-3),
+                        x[4] / (K1_PRIOR_SD if fit_k1 else 1e-4)])
+        return np.concatenate([r.ravel(), pri])
+
+    x0 = np.r_[np.asarray(x0, float)[:4], (x0[4] if len(x0) > 4 else 0.0) if fit_k1 else 0.0]
+    x0[4] = np.clip(x0[4], *K1_BOUNDS)
+    lb = [-np.inf, -89.0, -45.0, -np.inf, K1_BOUNDS[0]]
+    ub = [np.inf, 89.0, 45.0, np.inf, K1_BOUNDS[1]]
+    x0[1] = np.clip(x0[1], -88.9, 88.9)
+    x0[2] = np.clip(x0[2], -44.9, 44.9)
+    res = least_squares(resid, x0, loss="soft_l1", f_scale=2.0, x_scale=[5, 5, 2, 0.1, 0.05],
+                        bounds=(lb, ub))
+    return res
+
+
+def permuted(obs: pd.DataFrame, rng) -> pd.DataFrame:
+    """Null data: re-pair detections (pixels) with sun positions/times of other detections."""
+    groups = obs["group"].unique()
+    first = obs.drop_duplicates("group").set_index("group")
+    perm = dict(zip(groups, rng.permutation(groups)))
+    src = first.loc[[perm[g] for g in obs["group"]], ["s_az", "s_el", "time"]].to_numpy()
+    out = obs.copy()
+    out["s_az"], out["s_el"], out["time"] = src[:, 0].astype(float), src[:, 1].astype(float), src[:, 2]
+    out["t_az"] = out["s_az"]
+    out["t_el"] = np.where(out["kind"] == "glint", -out["s_el"], out["s_el"])
+    return out
+
+
+def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
+              min_inliers: int = 5, tol_deg: float = 3.0, seed: int = 0,
+              null_trials: int = 5) -> CalibResult:
+    """Fit the camera to sun/glint observations.
+
+    Acceptance requires (a) the geometric/consistency gates below and (b) a permutation
+    null test: the inlier count must clearly exceed the best count obtained after
+    randomly re-pairing detections with sun positions (``null_trials`` times). The null
+    adapts to each scene's clutter (static highlights, clouds, glitter) and to the number
+    of detections, which a fixed inlier threshold cannot.
+    """
+    if obs is None or obs.empty:
+        return CalibResult(False, None, reason="no observations")
+    obs = obs.reset_index(drop=True)
+    n_groups = obs["group"].nunique()
+    if n_groups < min_inliers:
+        return CalibResult(False, None, n_obs=n_groups, reason="too few observations")
+    rng = np.random.default_rng(seed)
+    idx = np.arange(len(obs))
+    if len(idx) > 400:
+        idx = rng.choice(idx, 400, replace=False)
+    cx, cy = (W - 1) / 2, (H - 1) / 2
+
+    # --- RANSAC over single-observation hypotheses and an HFOV sweep -------------
+    hyps = []
+    for hf in (45.0, 60.0, 75.0, 90.0, 110.0):
+        f0 = focal_from_hfov(hf, W)
+        for i in idx:
+            r = obs.iloc[i]
+            yaw = r.t_az - np.degrees(np.arctan2(r.u - cx, f0)) / max(np.cos(np.radians(r.t_el)), 0.2)
+            pitch = r.t_el + np.degrees(np.arctan2(r.v - cy, f0))
+            cam = Camera(yaw % 360, pitch, prior.roll, f0, W, H)
+            err = angular_errors(cam, obs)
+            inl = _best_per_group(obs, err, 2 * tol_deg)
+            hyps.append((int(inl.sum()), yaw % 360, pitch, f0))
+    hyps.sort(key=lambda h: -h[0])
+
+    best = None
+    tried = set()
+    for n_in, yaw, pitch, f0 in hyps[:15]:
+        key = (round(yaw / 3), round(pitch / 3), round(f0 / 20))
+        if key in tried or n_in < 3:
+            continue
+        tried.add(key)
+        x = np.array([yaw, pitch, prior.roll, np.log(f0), 0.0])
+        inl = _best_per_group(obs, angular_errors(_camera(x, W, H), obs), 2 * tol_deg)
+        for it in range(4):
+            if inl.sum() < 3:
+                break
+            res = _fit(obs[inl], x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
+            x = res.x
+            err = angular_errors(_camera(x, W, H), obs)
+            new = _best_per_group(obs, err, tol_deg if it >= 1 else 2 * tol_deg)
+            if np.array_equal(new, inl):
+                break
+            inl = new
+        if inl.sum() < 3:
+            continue
+        err = angular_errors(_camera(x, W, H), obs)
+        score = (int(inl.sum()), -float(np.median(err[inl])))
+        if best is None or score > best[0]:
+            best = (score, x, inl, res)
+    if best is None:
+        return CalibResult(False, None, n_obs=n_groups, reason="no consistent hypothesis")
+
+    _, x, inl, res = best
+    x[0] %= 360.0
+    cam = _camera(x, W, H)
+    err = angular_errors(cam, obs)
+    ib = obs[inl].copy()
+    ib["err_deg"] = err[inl]
+    n_in = int(ib["group"].nunique())
+    span_h = (pd.to_datetime(ib["time"]).max() - pd.to_datetime(ib["time"]).min()).total_seconds() / 3600
+    n_days = pd.to_datetime(ib["time"]).dt.date.nunique()
+    az_span = float(np.ptp(ib["t_az"])) if n_in else 0.0
+    rms = float(np.sqrt(np.mean(ib["err_deg"] ** 2)))
+
+    # covariance from the Jacobian (includes priors), inflated by reduced chi^2
+    try:
+        J = res.jac
+        dof = max(1, J.shape[0] - J.shape[1])
+        s2 = max(1.0, 2 * res.cost / dof)
+        cov = np.linalg.pinv(J.T @ J) * s2
+        sd = np.sqrt(np.clip(np.diag(cov), 0, None))
+        f = cam.f
+        dh = np.degrees(2 * (W / 2) / (f ** 2 + (W / 2) ** 2) * f) * sd[3]   # d hfov / d log f
+        sds = {"yaw": float(sd[0]), "pitch": float(sd[1]), "roll": float(sd[2]), "hfov": float(dh)}
+    except Exception:  # noqa: BLE001
+        sds = {}
+
+    glint_frac = float((ib["kind"] == "glint").mean()) if n_in else 0.0
+    # Two acceptance tiers. Small sets must fit tightly; large sets spread over several days
+    # and a wide range of solar azimuth are themselves strong protection against a chance
+    # alignment, so they tolerate more centroid noise (flare, glitter, residual distortion).
+    rms_max = 1.0 + 1.0 * glint_frac        # glint centroids are noisier than the sun's disc
+    strict = n_in >= min_inliers and (n_days >= 2 or span_h >= 1.5) and az_span >= 5.0 and rms < rms_max
+    broad_max = rms_max + 0.5
+    broad = n_in >= 8 and n_days >= 3 and az_span >= 10.0 and rms < broad_max
+    ok = strict or broad
+    if broad and not strict:
+        rms_max = broad_max
+    null_max = None
+    if ok and null_trials > 0 and "s_az" in obs.columns:
+        nrng = np.random.default_rng(seed + 1)
+        null_counts = [calibrate(permuted(obs, nrng), W, H, prior, min_inliers, tol_deg, seed + 2 + k,
+                                 null_trials=0).n_inliers for k in range(null_trials)]
+        null_max = int(max(null_counts))
+        ok = n_in >= max(1.5 * null_max, null_max + 4)
+    reason = "" if ok else (
+        f"inliers={n_in} days={n_days} span_h={span_h:.1f} az_span={az_span:.1f} rms={rms:.2f} "
+        f"(max {rms_max:.2f}) null_max_inliers={null_max}")
+    out = CalibResult(ok, cam, sds, n_groups, n_in, rms, ib, reason)
+    out.null_max_inliers = null_max
+    return out

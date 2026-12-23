@@ -1,0 +1,199 @@
+"""Command-line interface: ``hivis-orient <command>``."""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import traceback
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .config import Settings
+
+WEST_RELIEF = {"AK", "AZ", "CA", "CO", "ID", "MT", "NM", "NV", "OR", "UT", "WA", "WY"}
+
+
+def _read_cams(args) -> list[str]:
+    cams = list(args.cam_ids or [])
+    if getattr(args, "cams", None):
+        cams += [ln.split("#")[0].strip() for ln in Path(args.cams).read_text(encoding="utf-8").splitlines()]
+    return [c for c in cams if c]
+
+
+def cmd_catalog(args, s: Settings):
+    from .api.nims import NimsClient
+    from .evidence.metadata_prior import parse_description, stated_azimuth
+    df = NimsClient(s).catalog()
+    df["stated_azimuth_deg"] = df["camDesc"].fillna("").map(stated_azimuth)
+    df["direction_phrases"] = df["camDesc"].fillna("").map(lambda d: ";".join(x.kind for x in parse_description(d)))
+    out = s.data_dir / "catalog.parquet"
+    df.to_parquet(out, index=False)
+    df.to_csv(s.data_dir / "catalog.csv", index=False)
+    print(f"{len(df)} cameras -> {out}")
+    print(f"  with explicit cardinal direction in description: {df['stated_azimuth_deg'].notna().sum()}")
+    print(f"  with any direction phrase: {(df['direction_phrases'] != '').sum()}")
+
+
+def select_pilot(df: pd.DataFrame, n: int = 25, seed: int = 0) -> pd.DataFrame:
+    now = pd.Timestamp.now(tz="UTC")
+    d = df[(df["newestImageDT"] > now - pd.Timedelta(days=14))
+           & (df["createdDate"] < now - pd.Timedelta(days=240))
+           & df["nwisId"].notna() & (df["hideCam"] != True)  # noqa: E712
+           & df["lat"].notna()].copy()
+    d = d[~d["camDesc"].fillna("").str.contains(r"\bPTZ\b|pan tilt|trail cam", case=False, regex=True)]
+    rng = np.random.default_rng(seed)
+    picks: list[str] = []
+    reasons: dict[str, str] = {}
+
+    def take(pool: pd.DataFrame, k: int, why: str):
+        pool = pool[~pool["camId"].isin(picks)]
+        if pool.empty:
+            return
+        # spread across latitude: sort and take evenly spaced after a random shuffle
+        pool = pool.sample(frac=1.0, random_state=int(rng.integers(1 << 31))).sort_values("lat")
+        idx = np.linspace(0, len(pool) - 1, min(k, len(pool))).round().astype(int)
+        for c in pool["camId"].iloc[idx]:
+            picks.append(c)
+            reasons[c] = why
+
+    take(d[d["stated_azimuth_deg"].notna()], round(n * 0.4), "stated cardinal direction (validation proxy)")
+    take(d[d["direction_phrases"].str.contains("stream")], round(n * 0.2), "up/downstream phrase")
+    take(d[d["stateAbrv"].isin(WEST_RELIEF)], round(n * 0.2), "western relief / sky")
+    take(d, n - len(picks), "random (latitude-stratified)")
+    out = d.set_index("camId").loc[picks].reset_index()
+    out["pilot_reason"] = out["camId"].map(reasons)
+    return out
+
+
+def cmd_pilot(args, s: Settings):
+    cat = s.data_dir / "catalog.parquet"
+    if not cat.exists():
+        cmd_catalog(args, s)
+    df = pd.read_parquet(cat)
+    pilot = select_pilot(df, args.n, args.seed)
+    out = Path(args.out)
+    lines = [f"{r.camId}  # {r.stateAbrv} | {r.pilot_reason} | {' '.join(str(r.camDesc).split())[:70]}" for r in pilot.itertuples()]
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"{len(pilot)} pilot cameras -> {out}")
+
+
+def cmd_fetch(args, s: Settings):
+    from .api.nims import NimsClient
+    from .ingest.sampler import fetch_camera, summarize_manifest
+    nims = NimsClient(s)
+    for cid in _read_cams(args):
+        cam = nims.camera(cid)
+        man = fetch_camera(cam, s, nims, refresh=args.refresh)
+        print(cid, summarize_manifest(man))
+
+
+def cmd_analyze(args, s: Settings):
+    from .pipeline import analyze_camera
+    from .report.writer import summary_rows
+    failures = []
+    for cid in _read_cams(args):
+        try:
+            res = analyze_camera(cid, s, use_prior=not args.no_metadata_prior, refresh=args.refresh,
+                                 make_plots=not args.no_plots)
+            for r in res:
+                e = r.get("estimate")
+                if e:
+                    print(f"{cid} epoch {r['epoch']['index']}: az {e['azimuth_deg']:.1f} "
+                          f"[{e['azimuth_ci95_deg'][0]:.0f},{e['azimuth_ci95_deg'][1]:.0f}] "
+                          f"el {e['elevation_deg']:.1f} hfov {e['hfov_deg']:.0f} class {e['confidence']}")
+                else:
+                    print(f"{cid} epoch {r['epoch']['index']}: skipped (insufficient clear frames)")
+        except Exception as e:  # noqa: BLE001 - keep going in batch mode
+            failures.append((cid, repr(e)))
+            logging.error("%s failed: %s\n%s", cid, e, traceback.format_exc())
+    df = summary_rows(s.output_dir)
+    if not df.empty:
+        df.to_csv(s.output_dir / "summary.csv", index=False)
+        print(f"summary -> {s.output_dir / 'summary.csv'} ({len(df)} rows)")
+    if failures:
+        pd.DataFrame(failures, columns=["camId", "error"]).to_csv(s.output_dir / "failures.csv", index=False)
+        print(f"{len(failures)} failures -> {s.output_dir / 'failures.csv'}")
+
+
+def cmd_summarize(args, s: Settings):
+    from .report.writer import summary_rows
+    df = summary_rows(s.output_dir)
+    df.to_csv(s.output_dir / "summary.csv", index=False)
+    print(df.to_string(max_colwidth=40))
+
+
+def cmd_validate(args, s: Settings):
+    """Compare estimates with proxies: cardinal words in camDesc, and up/downstream phrases
+    combined with the NHD flow bearing. Both proxies are coarse (+-45 deg at best), so a
+    disagreement on a class-A camera warrants a visual check rather than counting as an error."""
+    from .report.writer import summary_rows
+    df = summary_rows(s.output_dir)
+    out = []
+    for proxy in ("stated_azimuth_deg", "stream_azimuth_deg"):
+        v = df[df[proxy].notna() & df["azimuth_deg"].notna()].copy()
+        if v.empty:
+            continue
+        v["proxy"] = proxy.replace("_azimuth_deg", "")
+        v["proxy_azimuth_deg"] = v[proxy]
+        v["err"] = ((v["azimuth_deg"] - v[proxy] + 180) % 360 - 180).abs()
+        out.append(v)
+    if not out:
+        print("no analysed cameras have a directional proxy")
+        return
+    v = pd.concat(out, ignore_index=True)
+    v["within_45"] = v["err"] <= 45
+    cols = ["camId", "epoch", "proxy", "proxy_azimuth_deg", "azimuth_deg", "err", "confidence", "metadata_prior_used"]
+    v[cols + ["flags"]].to_csv(s.output_dir / "validation.csv", index=False)
+    print(v[cols].round(1).to_string(index=False))
+    for (proxy, prior_used), g in v.groupby(["proxy", "metadata_prior_used"]):
+        print(f"\nproxy={proxy} metadata prior used={prior_used}: n={len(g)}  within 45 deg: "
+              f"{g['within_45'].mean():.0%}  median error {g['err'].median():.1f} deg")
+        for c, gc in g.groupby("confidence"):
+            print(f"   class {c}: n={len(gc)} within 45: {gc['within_45'].mean():.0%} "
+                  f"median {gc['err'].median():.1f}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="hivis-orient", description=__doc__)
+    p.add_argument("--data-dir")
+    p.add_argument("--output-dir")
+    p.add_argument("--lookback-days", type=int)
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("catalog", help="download the camera list")
+    sp = sub.add_parser("pilot", help="select a stratified pilot set")
+    sp.add_argument("--n", type=int, default=25)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--out", default="pilot_cameras.txt")
+    for name in ("fetch", "analyze", "run"):
+        sp = sub.add_parser(name, help={"fetch": "sample & download frames",
+                                        "analyze": "estimate orientation",
+                                        "run": "alias of analyze (batch over --cams)"}[name])
+        sp.add_argument("cam_ids", nargs="*")
+        sp.add_argument("--cams", help="file with one camId per line")
+        sp.add_argument("--refresh", action="store_true", help="re-sample days (ignore cached manifest)")
+        if name != "fetch":
+            sp.add_argument("--no-metadata-prior", action="store_true",
+                            help="exclude the camDesc/NHD prior (for validation)")
+            sp.add_argument("--no-plots", action="store_true")
+    sub.add_parser("summarize", help="collect outputs into summary.csv")
+    sub.add_parser("validate", help="compare estimates with directions stated in camDesc")
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    s = Settings()
+    if args.data_dir:
+        s.data_dir = Path(args.data_dir).resolve()
+    if args.output_dir:
+        s.output_dir = Path(args.output_dir).resolve()
+    if args.lookback_days:
+        s.lookback_days = args.lookback_days
+    s.ensure()
+    {"catalog": cmd_catalog, "pilot": cmd_pilot, "fetch": cmd_fetch, "analyze": cmd_analyze,
+     "run": cmd_analyze, "summarize": cmd_summarize, "validate": cmd_validate}[args.cmd](args, s)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
