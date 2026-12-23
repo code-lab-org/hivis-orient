@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from ..ingest.cache import min_channel
+
 
 @dataclass
 class Masks:
@@ -60,6 +62,6 @@ def overlay_mask(gray_stack: np.ndarray) -> np.ndarray:
 
 def static_saturation(rgb_stack: np.ndarray, overlay: np.ndarray, frac: float = 0.25,
                       thresh: int = 248) -> np.ndarray:
-    sat = (rgb_stack.min(axis=-1) >= thresh).mean(axis=0) >= frac
+    sat = (min_channel(rgb_stack) >= thresh).mean(axis=0) >= frac
     sat &= ~overlay
     return cv2.dilate(sat.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)

@@ -122,6 +122,27 @@ def column_ll(r: np.ndarray, sigma: float = SIGMA_DEG) -> np.ndarray:
     return np.where(np.isnan(ll), LL_FLOOR, ll)
 
 
+# column_ll tabulated for match_skyline, which needs it for ~10^8 residuals. Rounding to the
+# table step changes a residual by at most 0.005 deg (1% of SIGMA_DEG).
+LL_STEP_DEG = 0.005
+_LL_MAX_R, _LL_MAX_DELTA = 180.0, 15.0     # largest |residual| kept, largest pitch offset (_configs)
+_LL_ZERO = round((_LL_MAX_R + _LL_MAX_DELTA) / LL_STEP_DEG) + 1      # table index of r = 0
+_LL_TABLE = column_ll(np.arange(-_LL_ZERO, _LL_ZERO + 1) * LL_STEP_DEG)
+
+
+def offset_ll(r: np.ndarray, deltas: np.ndarray) -> np.ndarray:
+    """``column_ll(r + delta)`` summed over the last axis (columns), for each pitch offset.
+
+    ``r`` is (yaw, col), the result (delta, yaw). An offset only shifts the table index, so
+    the residuals are converted to indices once.
+    """
+    ok = ~np.isnan(r)
+    # beyond +-180 deg the likelihood is at its floor: clipping only bounds the index
+    i = np.rint(np.clip(np.where(ok, r, 0.0), -_LL_MAX_R, _LL_MAX_R) / LL_STEP_DEG).astype(np.int32) + _LL_ZERO
+    shifts = np.rint(np.asarray(deltas) / LL_STEP_DEG).astype(np.int32)
+    return np.stack([np.where(ok, _LL_TABLE[i + s], LL_FLOOR).sum(axis=1) for s in shifts])
+
+
 def _samples(mean: float, sd: float, k: int, lo: float = -np.inf, hi: float = np.inf):
     if k <= 1 or sd <= 1e-6:
         return np.array([mean]), np.array([0.0])
@@ -146,7 +167,7 @@ def _configs(g: SkyGeom):
         for hf, lh in zip(*hfovs):
             for k1, l1 in zip(k1s, lk):
                 out.append((float(r), float(hf), float(k1), float(lr + lh + l1)))
-    half = min(2.5 * psd, 15.0)
+    half = min(2.5 * psd, _LL_MAX_DELTA)
     step = 0.25 if half <= 3 else 0.5
     deltas = np.arange(-half, half + 1e-9, step)
     return out, deltas, -0.5 * (deltas / psd) ** 2
@@ -223,8 +244,7 @@ def match_skyline(u: np.ndarray, v: np.ndarray, width: int, height: int, horizon
         cam = Camera.from_hfov(0.0, geom.pitch, roll, hfov, width, height, k1)
         az_rel, el = az_el(cam.pixel_rays(uv))
         hy = hz.at(az_rel[None, :] + grid[:, None])                         # (yaw, col)
-        D = el[None, :] - hy
-        ll = w * column_ll(D[None, :, :] + deltas[:, None, None]).sum(axis=2)   # (delta, yaw)
+        ll = w * offset_ll(el[None, :] - hy, deltas)                        # (delta, yaw)
         ll += lw_d[:, None] + lw_c
         total = np.logaddexp(total, logsumexp(ll, axis=0))
         i, j = np.unravel_index(int(np.argmax(ll)), ll.shape)

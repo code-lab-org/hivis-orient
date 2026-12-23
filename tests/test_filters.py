@@ -37,3 +37,12 @@ def test_epochs_split_only_on_confident_view_change():
     assert diag["2024-01-05"]["status"] == "unverified"
     assert len(epochs) == 2
     assert set(epochs[1].days) == {"2024-01-06", "2024-01-07", "2024-01-08"}
+
+
+def test_fast_pixel_helpers_match_the_direct_formulas():
+    from hivis_orient.ingest.cache import luminance_linear, min_channel, srgb_to_linear
+    rgb = np.random.default_rng(0).integers(0, 256, (40, 50, 3), dtype=np.uint8)
+    lum = luminance_linear(rgb)
+    assert lum.dtype == np.float32
+    assert np.allclose(lum, srgb_to_linear(rgb) @ np.array([0.2126, 0.7152, 0.0722]), atol=1e-6)
+    assert np.array_equal(min_channel(rgb), rgb.min(axis=-1))

@@ -9,11 +9,13 @@ the sun's trajectory.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import cv2
 import numpy as np
 import pandas as pd
 
-from ..ingest.cache import read_rgb
+from ..ingest.cache import min_channel, read_rgb
 from . import glint as glint_mod
 from .base import Context, Evidence
 
@@ -32,7 +34,7 @@ def _annulus_mean(gray: np.ndarray, cx: float, cy: float, r0: float, r1: float) 
 
 def detect_sun(rgb: np.ndarray, valid: np.ndarray, static_sat: np.ndarray,
                min_area: int = 4, sat_thresh: int = 250) -> dict | None:
-    sat = (rgb.min(axis=2) >= sat_thresh) & valid & ~static_sat
+    sat = (min_channel(rgb) >= sat_thresh) & valid & ~static_sat
     if sat.sum() < min_area:
         return None
     n, lab, stats, cents = cv2.connectedComponentsWithStats(sat.astype(np.uint8), connectivity=8)
@@ -86,11 +88,14 @@ def run(ctx: Context, max_frames: int = 1500) -> tuple[Evidence, Evidence]:
     sel = fr[(fr["day_type"] == "clear") & (fr["sun_el"] > -1.0)]
     if len(sel) > max_frames:
         sel = sel.iloc[np.linspace(0, len(sel) - 1, max_frames).astype(int)]
-    sun_rows, glint_rows = [], []
-    for i, r in sel.iterrows():
-        rgb = read_rgb(r["path"])
+    has_water = bool(m.water.any())
+    glint_region = m.water & valid & ~m.static_sat
+
+    def scan(path: str, sun_el: float) -> tuple[dict | None, dict | None]:
+        """Sun and glint detections in one native-resolution frame."""
+        rgb = read_rgb(path)
         if rgb is None:
-            continue
+            return None, None
         if rgb.shape[1] != W:
             rgb = cv2.resize(rgb, (W, H), interpolation=cv2.INTER_AREA)
         d = detect_sun(rgb, valid, m.static_sat)
@@ -102,16 +107,21 @@ def run(ctx: Context, max_frames: int = 1500) -> tuple[Evidence, Evidence]:
                 kind = "glint"
             else:
                 kind = "unknown"
-            if trusted_seg and kind == "unknown":
-                d = None      # saturated ground objects (white concrete, cars) are not the sun
+            # saturated ground objects (white concrete, cars) are not the sun
+            d = None if trusted_seg and kind == "unknown" else {"kind": kind, **d}
+        g = glint_mod.detect_glint(rgb, glint_region) if has_water and sun_el > 2.0 else None
+        return d, None if g is None else {"kind": "glint", **g}
+
+    # decoding and the OpenCV / numpy work release the GIL; map keeps the frame order
+    with ThreadPoolExecutor(max_workers=ctx.settings.download_workers) as ex:
+        found = list(ex.map(scan, sel["path"], sel["sun_el"]))
+    sun_rows, glint_rows = [], []
+    for (i, r), (d, g) in zip(sel.iterrows(), found):
+        base = {"frame": i, "time": r["time"], "sun_az": r["sun_az"], "sun_el": r["sun_el"]}
         if d is not None:
-            sun_rows.append({"frame": i, "time": r["time"], "sun_az": r["sun_az"], "sun_el": r["sun_el"],
-                             "kind": kind, **d})
-        if r["sun_el"] > 2.0 and m.water.any():
-            g = glint_mod.detect_glint(rgb, m.water & valid & ~m.static_sat)
-            if g is not None:
-                glint_rows.append({"frame": i, "time": r["time"], "sun_az": r["sun_az"],
-                                   "sun_el": r["sun_el"], "kind": "glint", **g})
+            sun_rows.append({**base, **d})
+        if g is not None:
+            glint_rows.append({**base, **g})
     sun_obs = drop_static(pd.DataFrame(sun_rows), W)
     glint_obs = drop_static(pd.DataFrame(glint_rows), W)
     e2 = Evidence("E2_sun_detect", available=len(sun_obs) > 0, observations=sun_obs,
@@ -119,5 +129,5 @@ def run(ctx: Context, max_frames: int = 1500) -> tuple[Evidence, Evidence]:
                   note=f"{len(sun_obs)} bright-blob detections in {len(sel)} clear frames")
     e3 = Evidence("E3_glint", available=len(glint_obs) > 0, observations=glint_obs,
                   params={"n_detections": int(len(glint_obs)), "water_mask_px": int(m.water.sum())},
-                  note=(f"{len(glint_obs)} glint detections" if m.water.any() else "no water mask"))
+                  note=(f"{len(glint_obs)} glint detections" if has_water else "no water mask"))
     return e2, e3

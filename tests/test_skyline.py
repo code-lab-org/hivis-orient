@@ -203,3 +203,17 @@ def test_module_can_widen_its_systematic_error_in_fusion():
         fuse(GRID, [e], None, prior)
         widths.append(credible_arc(GRID, posterior(e.ll_yaw), 0.68)[2])
     assert widths[0] < 5 and widths[1] > 12
+
+
+def test_tabulated_likelihood_matches_the_formula():
+    """offset_ll (lookup table) equals column_ll in every column to within one table step
+    (0.005 deg x the steepest slope, 5.2 nats/deg), for offsets that are not multiples of the
+    step, columns without a ray (NaN) and out-of-range residuals; and it sums over columns."""
+    from hivis_orient.evidence.skyline_dem import LL_STEP_DEG, column_ll, offset_ll
+    r = np.random.default_rng(0).normal(0, 3, (20, 50))
+    r[:, 0], r[:, 1], r[:, 2], r[:, 3] = np.nan, 179.0, -1.8e308, np.inf
+    deltas = np.append(np.arange(-0.9371, 1.0, 0.25), [-15.0, 15.0])
+    exact = np.array([column_ll(r + d) for d in deltas])                      # (delta, yaw, col)
+    tab = offset_ll(r.reshape(-1, 1), deltas).reshape(exact.shape)            # one column at a time
+    assert np.abs(tab - exact).max() < 5.3 * LL_STEP_DEG
+    assert np.allclose(offset_ll(r, deltas), tab.sum(axis=2), atol=1e-9)
