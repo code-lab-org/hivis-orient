@@ -32,8 +32,9 @@ def _ll_at(ll: np.ndarray, grid: np.ndarray, yaw: float) -> float:
     return float(ll[i] - np.nanmax(ll))
 # Systematic-error floors (deg): model mismatch that more frames cannot average away
 # (non-vertical shadow casters, sloped ground, errors in the pitch/HFOV used, scene-specific
-# photometry). Each statistical likelihood is convolved with a von Mises kernel of this width.
-SYSTEMATIC_SD = {"E4_illumination_stats": 20.0, "E5_shadow_vp": 8.0}
+# photometry; for E7, camera position error and DEM/segmentation error). Each likelihood is
+# convolved with a von Mises kernel of this width.
+SYSTEMATIC_SD = {"E4_illumination_stats": 20.0, "E5_shadow_vp": 8.0, "E7_skyline_dem": 3.0}
 
 
 @dataclass

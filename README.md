@@ -38,7 +38,10 @@ hivis-orient run --cams pilot_cameras.txt                      # batch
 hivis-orient --output-dir outputs_noprior run --cams pilot_cameras.txt --no-metadata-prior
 hivis-orient --output-dir outputs_noprior validate             # vs directions stated in camDesc
 hivis-orient summarize
+hivis-orient run --cams terrain_cameras.txt --no-dem           # skip E7 (no 3DEP requests)
 ```
+
+`terrain_cameras.txt` lists mountain and volcano cameras with sky in view, used to exercise E7.
 
 Global options:
 
@@ -58,6 +61,7 @@ The optional `WATERDATA_API_KEY` environment variable takes an api.data.gov key 
 | NLDI `https://api.water.usgs.gov/nldi/` | NHD flowlines at the gauge, giving the local downstream flow bearing |
 | Open-Meteo archive (ERA5) | hourly cloud cover, used to pick clear and overcast days |
 | USGS National Map `USGSImageryOnly` tiles | orthoimagery for the field-of-view map |
+| USGS 3DEP `3DEPElevation/ImageServer/exportImage` | bare-earth DEM around the camera for E7 (≈6 m to 3 km, ≈40 m to 25 km) |
 
 All requests are cached under `data/`, throttled, and sent with a generic User-Agent.
 
@@ -80,14 +84,20 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 | E4 | `illumination_stats` | yaw | Sky saturation peaks when the sun is near the optical axis; visible-shadow fraction (from a per-day lit reference) is highest when back-lit and lowest when the sun is behind the camera |
 | E5 | `shadow_vp` | yaw (≈180° ambiguity) | LSD on shading-ratio images. Shadows of vertical objects meet at the vanishing point of the anti-solar azimuth |
 | E6 | `gravity` | pitch, roll, HFOV | GeoCalib (ECCV 2024), with a cross-check from the vertical vanishing point |
-| E7 | `skyline_dem` | all | 3DEP skyline matching. **Phase 4, not implemented yet** |
+| E7 | `skyline_dem` | yaw (pitch, HFOV) | The terrain horizon rendered from 3DEP is matched to the skyline in the sky mask (see below) |
 
+   **E7 terrain skyline** (`evidence/skyline_dem.py`, `geometry/horizon.py`, `api/dem.py`):
+   - Rays are marched from the camera (DEM height + 5 m) through a fine and a coarse DEM in the local UTM zone. The horizon is the maximum apparent elevation, with earth curvature, refraction (k = 0.13) and UTM grid convergence applied. Terrain closer than 200 m is ignored, because NIMS coordinates can be tens of metres off. Rays that reach open water see the sea horizon.
+   - The image skyline is the lower edge of the sky region in each column, passing through the overlay boxes but never ending on one.
+   - Yaw only adds a constant to the azimuth of every skyline ray, so the match is a 1-D circular search. Pitch is profiled as an elevation offset. Roll, HFOV and k1 are marginalised over prior samples: tight ones from the sun/glint calibration when it was accepted (E7 runs after it), otherwise broad ones around E6.
+   - The likelihood is one-sided. Trees, bridges and buildings may sit anywhere above the bare-earth horizon at no cost, while terrain poking into the sky is penalised.
+   - Columns are tempered to one independent column per 5° of skyline. If yaws more than 15° apart fit within 3 nats of each other, the module reports "ambiguous skyline" and is not used. This is common for gentle skylines when HFOV and pitch are unknown.
 5. **Calibration** (`fusion/calibrate.py`):
    - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals, with weak priors from E6. A radial distortion term `k1` is added once there are 20 or more inliers.
    - Acceptance needs consistency (enough inliers, several days, a spread of solar azimuths, a small RMS) **and** a permutation null test. Detections are randomly re-paired with other detections' sun positions and the fit is re-run 5 times. The real inlier count must be at least 1.5× and at least 4 more than the best shuffled count. This rejects static highlights, clouds and glitter, which fit equally well after shuffling.
 6. **Fusion** (`fusion/posterior.py`):
    - Sums the yaw log-likelihoods on a 1° grid, and adds the calibration term (sd ≥ 1°) when that fit is accepted.
-   - Before summing, the statistical modules are convolved with a systematic-error kernel (E5 8°, E4 20°). After tempering for temporal autocorrelation, this stops large frame counts from producing falsely narrow intervals.
+   - Before summing, the statistical modules are convolved with a systematic-error kernel (E7 3°, E5 8°, E4 20°). After tempering for temporal autocorrelation, this stops large frame counts from producing falsely narrow intervals.
    - Confidence classes:
      - **A**: the sun/glint geometric calibration was accepted. A marginal fit, with fewer than twice the permutation-null inliers, also needs an image cue that agrees within 30°; otherwise it is reported as B and flagged.
      - **B**: two or more informative image cues agree with the result, and the 95% interval is ≤ 120° wide.
@@ -101,6 +111,7 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 - `yaw_evidence.png`: compass plot of each module's likelihood and the fused posterior.
 - `sun_track_overlay.png`: predicted sun and glint tracks (solstices and equinox), horizon line and compass ticks on a median frame. This is a quick visual check.
 - `illumination_stats.png`: glare and shadow features against sun azimuth relative to the view.
+- `skyline_match.png`: the 3DEP horizon projected with E7's best fit over a median frame, plus the horizon profile with the fitted skyline rays.
 - `fov_map.png`: view wedge and 95% interval on USGS orthoimagery, with the NHD downstream bearing.
 - `masks.png`, `sun_glint_inliers.csv`.
 
@@ -127,6 +138,7 @@ The tests cover:
 - the static-highlight filter, and view-epoch splitting (only on confident view changes)
 - synthetic pole-shadow vanishing points
 - the description parser
+- E7: yaw recovery from a synthetic mountain skyline (with unknown pitch, roll, HFOV and distortion, and with a tree line), ambiguity on a periodic horizon, the overlay-aware skyline extraction, and DEM ray marching with grid convergence
 
 ## Validation (pilot)
 
@@ -141,4 +153,5 @@ Both proxies are noisy. On the pilot, several of them were shown to be wrong by 
 - The E4 and E5 statistics are tempered to account for temporal autocorrelation, but their intervals are approximate. Treat class B/C intervals as indicative.
 - Glint assumes horizontal, reasonably calm water. Sun detection needs the sun, or its glint, to be in frame at some time of year.
 - GeoCalib's uncertainties are floored (pitch ≥3°, roll ≥1°, HFOV ≥10°) because HIVIS scenes are out of its training domain.
+- E7 needs terrain against the sky. Many HIVIS cameras look down at the channel and show no sky, and much of the network is in low relief, so E7 is often unavailable. Without a sun/glint calibration, gentle skylines are usually ambiguous because HFOV and pitch trade off against yaw. 3DEP is bare earth and may predate glacier or landslide changes.
 - The camera coordinates in NIMS are sometimes the gauge's coordinates. The weak "river in view" prior is therefore used only when the camera is 25–1000 m from the flowline.

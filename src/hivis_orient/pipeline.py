@@ -181,10 +181,10 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
     e2, e3 = sun_detect.run(ctx)
     e4 = illumination_stats.run(ctx)
     e5 = shadow_vp.run(ctx)
-    e7 = skyline_dem.run(ctx)
 
     obs = build_observations(e2.observations, e3.observations)
     calib = calibrate(obs, W, H, prior)
+    e7 = skyline_dem.run(ctx, calib)   # after calibration: uses its geometry when accepted
     cal_ev = Evidence("E2E3_sun_glint_calibration", calib.accepted, params=calib.to_dict(),
                       note="accepted" if calib.accepted else f"not accepted: {calib.reason}")
     if calib.accepted:
@@ -233,6 +233,10 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
             det = calib.inliers if calib.accepted else None
             files["sun_overlay"] = plots.sun_overlay(bg, final_cam, float(cam["lat"]), float(cam["lng"]), year,
                                                      out_dir / "sun_track_overlay.png", det).name
+            if e7.diagnostics.get("fit") is not None:
+                files["skyline"] = plots.skyline_match(bg, e7.diagnostics, (W, H), est.yaw,
+                                                       f"{cam_id} (epoch {epoch_no}): terrain skyline (3DEP)",
+                                                       out_dir / "skyline_match.png").name
             if e4.available:
                 files["illumination"] = plots.illumination_curves(e4.diagnostics, est.yaw,
                                                                   out_dir / "illumination_stats.png").name

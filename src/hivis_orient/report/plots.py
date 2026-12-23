@@ -120,6 +120,60 @@ def sun_overlay(img: np.ndarray, cam: Camera, lat: float, lon: float, year: int,
     return path
 
 
+def skyline_match(img: np.ndarray, diag: dict, native_size: tuple[int, int], final_yaw: float,
+                  title: str, path: Path) -> Path:
+    """E7: 3DEP horizon projected with the skyline fit over the image, and the azimuth profile."""
+    sm = diag["fit"]
+    aw, ah = diag["analysis_size"]
+    h, w = img.shape[:2]
+    cam = Camera.from_hfov(sm.yaw, sm.pitch, sm.roll, sm.hfov, aw, ah, sm.k1).scaled(w, h)
+    haz, hel = np.asarray(diag["horizon_az"]), np.asarray(diag["horizon_el"])
+    sky_uv = np.asarray(diag["skyline_uv"]) * (w / aw)
+    dem_col, sky_col = MODULE_COLOR["E7_skyline_dem"], SLOTS[0]
+
+    fig, (ax, bx) = plt.subplots(2, 1, figsize=(8, 8 * h / w + 3.4),
+                                 gridspec_kw={"height_ratios": [1.0, 0.45]})
+    ax.imshow(img)
+    ax.grid(False)
+    ax.plot(sky_uv[:, 0], sky_uv[:, 1], color="white", lw=1.2, ls="--", label="image skyline (sky mask)")
+    uv, fr = cam.project_azel(haz, np.nan_to_num(hel, nan=-0.05))
+    # only directions near the field of view: with barrel distortion (k1 < 0), points far
+    # outside it fold back into the frame
+    near = np.abs((haz - sm.yaw + 180) % 360 - 180) <= sm.hfov / 2 + 5
+    vis = cam.in_view(uv, fr, margin=2) & near
+    ax.plot(np.where(vis, uv[:, 0], np.nan), np.where(vis, uv[:, 1], np.nan), color=dem_col, lw=2,
+            label="3DEP terrain horizon")
+    ax.set_xlim(0, w)
+    ax.set_ylim(h, 0)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.legend(loc="lower right", fontsize=8, labelcolor=TEXT, frameon=True, facecolor="white", framealpha=0.85)
+    ax.set_title(title)
+
+    rel = (haz - sm.yaw + 180) % 360 - 180
+    o = np.argsort(rel)
+    bx.plot(rel[o], hel[o], color=dem_col, lw=2, label="3DEP terrain horizon")
+    srel = (sm.az - sm.yaw + 180) % 360 - 180
+    bx.scatter(srel, sm.el, s=10, color=sky_col, label="image skyline (fitted rays)", zorder=3)
+    half = sm.hfov / 2
+    bx.axvspan(-half, half, color=GRID, alpha=0.5, lw=0, label="field of view")
+    bx.set_xlim(-180, 180)
+    bx.set_xticks(range(-180, 181, 45))
+    bx.set_xlabel(f"azimuth relative to skyline-fit view azimuth {sm.yaw:.1f}\u00b0 (\u00b0)")
+    bx.set_ylabel("elevation (\u00b0)")
+    top = max(np.nanmax(hel), np.nanmax(sm.el)) if len(sm.el) else np.nanmax(hel)
+    bx.set_ylim(min(-1.0, np.nanmin(hel) - 0.5), top + 1.0)
+    bx.legend(loc="upper right", fontsize=8)
+    bx.set_title(f"fit: yaw {sm.yaw:.1f}\u00b0  pitch {sm.pitch:.1f}\u00b0  roll {sm.roll:.1f}\u00b0  "
+                 f"HFOV {sm.hfov:.0f}\u00b0  |  matched {sm.matched_frac:.0%}, above terrain "
+                 f"{sm.obstructed_frac:.0%}, below {sm.violated_frac:.0%}  |  final yaw {final_yaw:.1f}\u00b0",
+                 fontsize=8, fontweight="normal")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
 def illumination_curves(diag: dict, yaw: float, path: Path) -> Path:
     """Glare and shadow features against sun azimuth relative to the estimated view azimuth."""
     rel = (np.asarray(diag["sun_az"]) - yaw + 180) % 360 - 180

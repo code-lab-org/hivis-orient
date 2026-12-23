@@ -178,6 +178,8 @@ def main(argv=None):
             sp.add_argument("--no-metadata-prior", action="store_true",
                             help="exclude the camDesc/NHD prior (for validation)")
             sp.add_argument("--no-plots", action="store_true")
+            sp.add_argument("--no-dem", action="store_true",
+                            help="skip E7 terrain-skyline matching (no 3DEP requests)")
     sub.add_parser("summarize", help="collect outputs into summary.csv")
     sub.add_parser("validate", help="compare estimates with directions stated in camDesc")
     args = p.parse_args(argv)
@@ -190,6 +192,8 @@ def main(argv=None):
         s.output_dir = Path(args.output_dir).resolve()
     if args.lookback_days:
         s.lookback_days = args.lookback_days
+    if getattr(args, "no_dem", False):
+        s.use_dem = False
     s.ensure()
     {"catalog": cmd_catalog, "pilot": cmd_pilot, "fetch": cmd_fetch, "analyze": cmd_analyze,
      "run": cmd_analyze, "summarize": cmd_summarize, "validate": cmd_validate}[args.cmd](args, s)

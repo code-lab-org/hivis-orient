@@ -27,7 +27,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dl = ["torch", "transformers", "geocalib @ git+https://github.com/cvg/GeoCalib.git"]
-dem = ["py3dep"]
 dev = ["pytest"]
 
 [project.scripts]

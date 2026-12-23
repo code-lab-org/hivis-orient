@@ -13,6 +13,9 @@ NIMS_BASE = "https://api.waterdata.usgs.gov/nims/v0/"
 S3_BASE = "https://usgs-nims-images.s3.amazonaws.com/"
 NLDI_BASE = "https://api.water.usgs.gov/nldi/linked-data/"
 OPEN_METEO_ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
+THREEDEP_EXPORT = (
+    "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
+)
 USGS_IMAGERY_TILES = (
     "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
 )
@@ -51,6 +54,13 @@ class Settings:
     pitch_prior_deg: tuple[float, float] = (-10.0, 15.0)
     roll_prior_deg: tuple[float, float] = (0.0, 3.0)
 
+    # E7 terrain skyline (USGS 3DEP)
+    use_dem: bool = True
+    dem_radius_m: float = 25000.0     # far-field DEM half-width (~40 m pixels)
+    dem_near_radius_m: float = 3000.0 # near-field DEM half-width (~6 m pixels)
+    dem_min_dist_m: float = 200.0     # ignore terrain closer than this (camera position error)
+    camera_height_m: float = 5.0      # assumed camera height above the DEM surface
+
     @property
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
@@ -58,6 +68,10 @@ class Settings:
     @property
     def image_dir(self) -> Path:
         return self.data_dir / "images"
+
+    @property
+    def dem_dir(self) -> Path:
+        return self.data_dir / "dem"
 
     def ensure(self) -> "Settings":
         for p in (self.data_dir, self.output_dir, self.cache_dir, self.image_dir):
