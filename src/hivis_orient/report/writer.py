@@ -39,6 +39,16 @@ def write_json(path: Path, data: dict) -> Path:
     return path
 
 
+def _reviewed(cam_id: str, epoch) -> float | None:
+    """Reviewed azimuth (reviews/orientation_reviews.csv), for validation only."""
+    try:
+        from ..reviews import lookup
+        r = lookup(cam_id, epoch)
+    except Exception:  # noqa: BLE001 - a broken review file must not stop the summary
+        return None
+    return None if r is None else r["azimuth_deg"]
+
+
 def summary_rows(output_dir: Path) -> pd.DataFrame:
     rows = []
     for p in sorted(Path(output_dir).glob("*/epoch*/orientation.json")):
@@ -60,6 +70,7 @@ def summary_rows(output_dir: Path) -> pd.DataFrame:
             "azimuth_ci95_lo": (est.get("azimuth_ci95_deg") or [None, None])[0],
             "azimuth_ci95_hi": (est.get("azimuth_ci95_deg") or [None, None])[1],
             "stated_azimuth_deg": d.get("validation", {}).get("stated_azimuth_deg"),
+            "reviewed_azimuth_deg": _reviewed(d["camera"]["camId"], d["epoch"]["index"]),
             "stream_azimuth_deg": stream[0] if stream else None,
             "metadata_prior_used": d.get("run", {}).get("use_metadata_prior"),
             "flags": " | ".join(est.get("flags", [])),

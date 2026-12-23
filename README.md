@@ -138,6 +138,27 @@ Re-analysing a camera removes the results of epochs that the new run no longer f
 
 `outputs/summary.csv` has one row per camera and epoch. `validation.csv` is written by `validate`.
 
+## Reviewing results
+
+```bash
+hivis-orient --output-dir outputs_all review          # opens http://127.0.0.1:8765/
+```
+
+`review` serves a local page, reachable only from this computer. It lists every analysed camera epoch, with filters for confidence class and review state. For each epoch the page shows:
+
+- an interactive map on USGS imagery, with the pipeline's view wedge, its 95% interval, and the stated and stream bearings;
+- frames from the camera, shown in a "Map + camera" split view or on their own. The page shows one frame per sampled day of the epoch, taken from the frame manifest. It opens on the clear-day frame with the sun highest. Your browser loads each frame at full resolution from the public NIMS S3 bucket, so frames need not be cached locally. The sun's direction for the shown frame is drawn on the map. `[` and `]` step through the frames, and clicking a frame enlarges it. Without a manifest, the page shows the saved median frame from `sun_track_overlay.png` instead;
+- the pipeline's `fov_map.png`;
+- the other figures, which open full size when clicked.
+
+To record a review:
+
+- Choose a flag: OK, wrong or unsure.
+- Click the map to set a reviewed azimuth (drawn in orange), and Shift+click to move the camera.
+- Add a comment, then save.
+
+Reviews are written to `reviews/orientation_reviews.csv`. A flag-only row (no azimuth) keeps the pipeline's azimuth. Keyboard: `J`/`K` next and previous, `1`/`2`/`3` flags, `M` map or figure, `Ctrl+Enter` save and next. `#camId/epoch` in the URL opens that epoch. Options are `--port`, `--reviews FILE` and `--no-browser`.
+
 ## Conventions
 
 - Azimuth is in degrees clockwise from **true** north.

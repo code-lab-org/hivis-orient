@@ -1,0 +1,4 @@
+camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note
+ID_Portneuf_River_at_Pocatello,,67.5,22.5,,,manual review of the image and the 1 m DEM,2026-12-23,"ENE across the channel from the west levee; the pipeline's 244 deg is the 180 deg flip; the water/DEM shoreline match peaks at 60-80 deg"
+MI_Detroit_River_at_Fort_Wayne_at_Detroit,,86,5,,,image check (landmark and sun),2026-12-23,"confirms the pipeline (class A): the Ambassador Bridge (bearing 46 deg from the gauge) is at the left edge of the 81 deg view; sun glitter at frame centre at 10:45 EDT on 2026-07-12 (sun az 106 deg). The description's 'looking north' is wrong: the view is east across the river toward Windsor"
+NE_Platte_River_at_North_Bend,,243,5,,,image check (sun in frame),2026-12-23,"confirms the pipeline (class A): the sun (az 238 deg, el 20 deg) is just left of frame centre at 16:15 CST on 2026-02-27; the view is upstream along the river (WSW), not north as the description says"

@@ -165,16 +165,19 @@ def cmd_summarize(args, s: Settings):
 
 
 def cmd_validate(args, s: Settings):
-    """Compare estimates with proxies: cardinal words in camDesc, and up/downstream phrases
-    combined with the NHD flow bearing. Both proxies are coarse (+-45 deg at best), so a
-    disagreement on a class-A camera warrants a visual check rather than counting as an error."""
+    """Compare estimates with proxies: reviewed azimuths (reviews/orientation_reviews.csv),
+    cardinal words in camDesc, and up/downstream phrases combined with the NHD flow bearing.
+    The last two are coarse (+-45 deg at best), so a disagreement on a class-A camera
+    warrants a visual check rather than counting as an error."""
     from .report.writer import summary_rows
     df = summary_rows(s.output_dir)
     if df.empty:
         print(f"no results in {s.output_dir}")
         return
     out = []
-    for proxy in ("stated_azimuth_deg", "stream_azimuth_deg"):
+    for proxy in ("reviewed_azimuth_deg", "stated_azimuth_deg", "stream_azimuth_deg"):
+        if proxy not in df:
+            continue
         v = df[df[proxy].notna() & df["azimuth_deg"].notna()].copy()
         if v.empty:
             continue
@@ -196,6 +199,13 @@ def cmd_validate(args, s: Settings):
         for c, gc in g.groupby("confidence"):
             print(f"   class {c}: n={len(gc)} within 45: {gc['within_45'].mean():.0%} "
                   f"median {gc['err'].median():.1f}")
+
+
+def cmd_review(args, s: Settings):
+    """Serve the review page for the results in --output-dir."""
+    from .review_ui import serve
+    serve(s.output_dir, args.reviews, port=args.port, open_browser=not args.no_browser,
+          manifests=s.data_dir / "manifests")
 
 
 def main(argv=None):
@@ -244,6 +254,10 @@ def main(argv=None):
     sp.add_argument("--no-dem", action="store_true", help="skip E7 terrain-skyline matching")
     sub.add_parser("summarize", help="collect outputs into summary.csv")
     sub.add_parser("validate", help="compare estimates with directions stated in camDesc")
+    sp = sub.add_parser("review", help="open a local page to review the results and record reviews")
+    sp.add_argument("--port", type=int, default=8765, help="0 picks a free port")
+    sp.add_argument("--reviews", help="review CSV (default reviews/orientation_reviews.csv)")
+    sp.add_argument("--no-browser", action="store_true", help="do not open a browser")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -259,7 +273,7 @@ def main(argv=None):
     s.ensure()
     {"catalog": cmd_catalog, "pilot": cmd_pilot, "fetch": cmd_fetch, "analyze": cmd_analyze,
      "run": cmd_analyze, "batch": cmd_batch, "summarize": cmd_summarize,
-     "validate": cmd_validate}[args.cmd](args, s)
+     "validate": cmd_validate, "review": cmd_review}[args.cmd](args, s)
 
 
 if __name__ == "__main__":

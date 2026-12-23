@@ -1,0 +1,49 @@
+"""Reviewed orientations: epoch rows before camera rows."""
+from hivis_orient import reviews
+
+
+def test_lookup(tmp_path):
+    p = tmp_path / "r.csv"
+    p.write_text("camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note\n"
+                 "A,,67.5,,,,check,2026-12-23,\n"
+                 "A,epoch1,120,10,42.1,-112.4,check,2026-12-23,moved\n")
+    reviews.load.cache_clear()
+    r0 = reviews.lookup("A", "epoch0", str(p))
+    assert r0["azimuth_deg"] == 67.5 and r0["azimuth_tol_deg"] == reviews.DEFAULT_TOL_DEG and r0["lat"] is None
+    r1 = reviews.lookup("A", 1, str(p))
+    assert r1["azimuth_deg"] == 120 and r1["lat"] == 42.1 and r1["note"] == "moved"
+    assert reviews.lookup("B", 0, str(p)) is None
+    assert reviews.lookup("A", None, str(p))["azimuth_deg"] == 67.5
+    assert reviews.lookup("A", 0, str(tmp_path / "missing.csv")) is None
+
+
+def test_repository_reviews_parse():
+    reviews.load.cache_clear()
+    r = reviews.lookup("ID_Portneuf_River_at_Pocatello", "epoch0")
+    assert r is not None and 45 <= r["azimuth_deg"] <= 90
+
+
+def test_upsert_keeps_other_rows_and_columns(tmp_path):
+    p = tmp_path / "r.csv"
+    p.write_text("camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note\n"
+                 "A,,67.5,22.5,,,check,2026-12-23,\"a, b\"\n"
+                 "B,,10,5,,,check,2026-12-23,\n")
+    rows = reviews.upsert({"camId": "C", "epoch": "epoch1", "flag": "wrong", "note": "flipped"}, p)
+    assert [r["camId"] for r in rows] == ["A", "B", "C"] and rows[2]["flag"] == "wrong" and rows[2]["date"]
+    rows = reviews.upsert({"camId": "A", "epoch": "", "azimuth_deg": "370", "flag": "ok"}, p)
+    assert [r["camId"] for r in rows] == ["A", "B", "C"] and rows[0]["azimuth_deg"] == "10"
+    assert reviews.lookup("A", 0, str(p))["flag"] == "ok"
+    assert reviews.lookup("C", 1, str(p))["azimuth_deg"] is None
+    rows = reviews.upsert({"camId": "B", "epoch": ""}, p, delete=True)
+    assert [r["camId"] for r in rows] == ["A", "C"]
+    assert reviews.read_rows(p)[0]["note"] == ""                       # replaced row: note cleared
+    assert "flag" in p.read_text().splitlines()[0]
+
+
+def test_upsert_rejects_bad_values(tmp_path):
+    import pytest
+    p = tmp_path / "r.csv"
+    for bad in ({"camId": ""}, {"camId": "A", "flag": "maybe"}, {"camId": "A", "azimuth_deg": "east"}):
+        with pytest.raises(ValueError):
+            reviews.upsert(bad, p)
+    assert not p.exists()
