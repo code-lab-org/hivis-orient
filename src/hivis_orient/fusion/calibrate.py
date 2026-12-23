@@ -17,7 +17,7 @@ import pandas as pd
 from scipy.optimize import least_squares
 
 from ..evidence.base import GeometryPrior
-from ..geometry.camera import Camera, enu_dir, focal_from_hfov
+from ..geometry.camera import Camera, enu_dir, focal_from_hfov, rotations
 
 SIGMA_DEG = {"sun": 0.4, "glint": 1.2, "unknown": 0.8}
 
@@ -65,32 +65,77 @@ K1_PRIOR_SD = 0.08
 MIN_INLIERS_K1 = 20
 
 
+HFOV_HYPOTHESES = (45.0, 60.0, 75.0, 90.0, 110.0)
+
+
 def _camera(x, W, H) -> Camera:
     return Camera(float(x[0]), float(x[1]), float(x[2]), float(np.exp(x[3])), W, H,
                   k1=float(x[4]) if len(x) > 4 else 0.0)
 
 
+def _angles(cos_ang: np.ndarray) -> np.ndarray:
+    return np.degrees(np.arccos(np.clip(cos_ang, -1, 1)))
+
+
 def angular_errors(cam: Camera, obs: pd.DataFrame) -> np.ndarray:
+    """Angle (deg) between each observation's pixel ray and its target direction."""
     rays = cam.pixel_rays(obs[["u", "v"]].to_numpy())
     d = enu_dir(obs["t_az"].to_numpy(), obs["t_el"].to_numpy())
-    return np.degrees(np.arccos(np.clip((rays * d).sum(axis=1), -1, 1)))
+    return _angles((rays * d).sum(axis=1))
 
 
-def _best_per_group(obs: pd.DataFrame, err: np.ndarray, tol: float) -> np.ndarray:
-    """Inlier mask allowing at most one interpretation per detection group."""
-    inl = err < tol
-    if obs["group"].duplicated().any():
-        e = pd.Series(np.where(inl, err, np.inf), index=obs.index)
-        best = e.groupby(obs["group"]).transform("min")
-        inl &= (e == best).to_numpy()
-    return inl
+class _ObsArrays:
+    """The observation table as numpy arrays, built once per :func:`calibrate` call.
+
+    The RANSAC loop scores thousands of hypotheses; reading DataFrame columns and running
+    a pandas groupby for each one dominated the run time.
+    """
+
+    def __init__(self, obs: pd.DataFrame):
+        self.uv = obs[["u", "v"]].to_numpy(float)
+        self.t_az = obs["t_az"].to_numpy(float)
+        self.t_el = obs["t_el"].to_numpy(float)
+        self.d = enu_dir(self.t_az, self.t_el)
+        self.sig = np.radians(obs["sigma_deg"].to_numpy(float))
+        _, gid = np.unique(obs["group"].astype(str).to_numpy(), return_inverse=True)
+        self.gid = gid.reshape(-1)
+        self.order = np.argsort(self.gid, kind="stable")
+        self.starts = np.flatnonzero(np.r_[True, np.diff(self.gid[self.order]) != 0])
+        self.shared = len(self.starts) < len(self.gid)     # some detection has 2 readings
+
+    def errors(self, cam: Camera) -> np.ndarray:
+        return _angles((cam.pixel_rays(self.uv) * self.d).sum(axis=1))
+
+    def best_per_group(self, err: np.ndarray, tol: float) -> np.ndarray:
+        """Inlier mask (same shape as ``err``, last axis = observations) allowing at most
+        one interpretation per detection group."""
+        inl = err < tol
+        if not self.shared:
+            return inl
+        e = np.where(inl, err, np.inf)
+        best = np.minimum.reduceat(e[..., self.order], self.starts, axis=-1)
+        return inl & (e == best[..., self.gid])
 
 
-def _fit(obs: pd.DataFrame, x0, W, H, prior: GeometryPrior, fit_k1: bool = False):
-    """Robust fit of (yaw, pitch, roll, log f, k1); k1 is held at 0 unless fit_k1."""
-    uv = obs[["u", "v"]].to_numpy()
-    d = enu_dir(obs["t_az"].to_numpy(), obs["t_el"].to_numpy())
-    sig = np.radians(obs["sigma_deg"].to_numpy())[:, None]
+def _hypothesis_counts(A: _ObsArrays, idx: np.ndarray, f0: float, roll: float, W: int, H: int,
+                       tol: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Single-observation hypotheses (yaw, pitch) at focal ``f0`` and their inlier counts."""
+    cx, cy = (W - 1) / 2, (H - 1) / 2
+    u, v, t_az, t_el = A.uv[idx, 0], A.uv[idx, 1], A.t_az[idx], A.t_el[idx]
+    yaw = (t_az - np.degrees(np.arctan2(u - cx, f0)) / np.maximum(np.cos(np.radians(t_el)), 0.2)) % 360
+    pitch = t_el + np.degrees(np.arctan2(v - cy, f0))
+    R = rotations(yaw, pitch, roll)                                             # (M,3,3)
+    rc = np.column_stack([(A.uv[:, 0] - cx) / f0, (A.uv[:, 1] - cy) / f0, np.ones(len(A.uv))])
+    rc /= np.linalg.norm(rc, axis=1, keepdims=True)                             # (N,3), k1 = 0
+    err = _angles(np.einsum("nj,mjk,nk->mn", rc, R, A.d, optimize=True))      # (M,N)
+    return A.best_per_group(err, tol).sum(axis=1), yaw, pitch
+
+
+def _fit(A: _ObsArrays, sel: np.ndarray, x0, W, H, prior: GeometryPrior, fit_k1: bool = False):
+    """Robust fit of (yaw, pitch, roll, log f, k1) to observations ``sel`` (bool mask);
+    k1 is held at 0 unless fit_k1."""
+    uv, d = A.uv[sel], A.d[sel]
+    sig = A.sig[sel][:, None]
     lf0 = np.log(focal_from_hfov(prior.hfov, W))
     lf_sd = abs(np.log(focal_from_hfov(max(prior.hfov - prior.hfov_sd, 5), W)) - lf0)
 
@@ -148,20 +193,14 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
     idx = np.arange(len(obs))
     if len(idx) > 400:
         idx = rng.choice(idx, 400, replace=False)
-    cx, cy = (W - 1) / 2, (H - 1) / 2
+    A = _ObsArrays(obs)
 
     # --- RANSAC over single-observation hypotheses and an HFOV sweep -------------
     hyps = []
-    for hf in (45.0, 60.0, 75.0, 90.0, 110.0):
+    for hf in HFOV_HYPOTHESES:
         f0 = focal_from_hfov(hf, W)
-        for i in idx:
-            r = obs.iloc[i]
-            yaw = r.t_az - np.degrees(np.arctan2(r.u - cx, f0)) / max(np.cos(np.radians(r.t_el)), 0.2)
-            pitch = r.t_el + np.degrees(np.arctan2(r.v - cy, f0))
-            cam = Camera(yaw % 360, pitch, prior.roll, f0, W, H)
-            err = angular_errors(cam, obs)
-            inl = _best_per_group(obs, err, 2 * tol_deg)
-            hyps.append((int(inl.sum()), yaw % 360, pitch, f0))
+        counts, yaws, pitches = _hypothesis_counts(A, idx, f0, prior.roll, W, H, 2 * tol_deg)
+        hyps.extend(zip(counts.tolist(), yaws.tolist(), pitches.tolist(), [f0] * len(idx)))
     hyps.sort(key=lambda h: -h[0])
 
     best = None
@@ -172,21 +211,27 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
             continue
         tried.add(key)
         x = np.array([yaw, pitch, prior.roll, np.log(f0), 0.0])
-        inl = _best_per_group(obs, angular_errors(_camera(x, W, H), obs), 2 * tol_deg)
+        inl = A.best_per_group(A.errors(_camera(x, W, H)), 2 * tol_deg)
+        res, fitted = None, None
         for it in range(4):
             if inl.sum() < 3:
                 break
-            res = _fit(obs[inl], x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
-            x = res.x
-            err = angular_errors(_camera(x, W, H), obs)
-            new = _best_per_group(obs, err, tol_deg if it >= 1 else 2 * tol_deg)
-            if np.array_equal(new, inl):
+            res = _fit(A, inl, x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
+            x, fitted = res.x, inl
+            # the first pass gathers inliers at twice the tolerance; stop only once the
+            # set selected at the final tolerance is stable
+            new = A.best_per_group(A.errors(_camera(x, W, H)), tol_deg if it >= 1 else 2 * tol_deg)
+            if it >= 1 and np.array_equal(new, inl):
                 break
             inl = new
-        if inl.sum() < 3:
+        if res is None or inl.sum() < 3:
             continue
-        err = angular_errors(_camera(x, W, H), obs)
-        score = (int(inl.sum()), -float(np.median(err[inl])))
+        if not np.array_equal(inl, fitted):
+            # iterations ran out: refit so the parameters and covariance match `inl`
+            res = _fit(A, inl, x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
+            x = res.x
+        err = A.errors(_camera(x, W, H))
+        score = (int(inl.sum()), -float(np.nanmedian(err[inl])))
         if best is None or score > best[0]:
             best = (score, x, inl, res)
     if best is None:
@@ -195,7 +240,7 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
     _, x, inl, res = best
     x[0] %= 360.0
     cam = _camera(x, W, H)
-    err = angular_errors(cam, obs)
+    err = A.errors(cam)
     ib = obs[inl].copy()
     ib["err_deg"] = err[inl]
     n_in = int(ib["group"].nunique())

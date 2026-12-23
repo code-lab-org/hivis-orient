@@ -76,8 +76,10 @@ def fetch_dem(lat: float, lon: float, radius_m: float, size: int, cache_dir: Pat
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f"{lat:.5f}_{lon:.5f}_{int(radius_m)}_{size}.npz"
     if path.exists():
+        # cached grids were cleaned before saving; cleaning again would widen the NaN rim
         d = np.load(path)
-        return Dem(_clean(d["z"]), float(d["x0"]), float(d["y0"]), float(d["res"]), int(d["epsg"]))
+        return Dem(d["z"].astype(np.float32, copy=False), float(d["x0"]), float(d["y0"]),
+                   float(d["res"]), int(d["epsg"]))
 
     import cv2
     x, y = to_utm(lat, lon, epsg)

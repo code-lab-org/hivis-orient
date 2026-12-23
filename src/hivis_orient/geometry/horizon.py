@@ -23,9 +23,11 @@ class Horizon:
     step: float
 
     def at(self, az_deg: np.ndarray) -> np.ndarray:
-        """Nearest-sample lookup (az may be any real number)."""
-        i = np.rint(np.asarray(az_deg) / self.step).astype(int) % len(self.az)
-        return self.el[i]
+        """Nearest-sample lookup (az may be any real number; NaN in -> NaN out)."""
+        az = np.asarray(az_deg, dtype=float)
+        ok = np.isfinite(az)
+        i = np.rint(np.where(ok, az, 0.0) / self.step).astype(int) % len(self.az)
+        return np.where(ok, self.el[i], np.nan)
 
     def relief(self, width_deg: float) -> np.ndarray:
         """Max-min horizon elevation in a window of ``width_deg`` centred on each azimuth."""

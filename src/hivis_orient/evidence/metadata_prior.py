@@ -29,7 +29,9 @@ ABBR = {"N": 0, "NNE": 22.5, "NE": 45, "ENE": 67.5, "E": 90, "ESE": 112.5, "SE":
         "S": 180, "SSW": 202.5, "SW": 225, "WSW": 247.5, "W": 270, "WNW": 292.5, "NW": 315, "NNW": 337.5}
 
 _CARD = r"(north|south|east|west)(?:[\s-]?(north|south|east|west))?(?:[\s-]?(north|south|east|west))?"
-_VERB = r"(?:look\w*|view\w*|fac\w*|point\w*|aim\w*|orient\w*|turn\w*|direct\w*|toward\w*)"
+# "direct" takes only verb endings: "directly north/downstream of ..." states a location
+_VERB = (r"(?:look\w*|view\w*|fac\w*|point\w*|aim\w*|orient\w*|turn\w*|direct(?:ed|s|ing)?"
+         r"|toward\w*)")
 _FILL = r"(?:(?:to|towards?|the|due|slightly|generally|mostly|almost|roughly|approximately|more|in|a|direction|of)\s+)*"
 
 RE_VERB_CARD = re.compile(rf"\b{_VERB}\s+{_FILL}{_CARD}(?:ward|erly|ern)?\b", re.I)

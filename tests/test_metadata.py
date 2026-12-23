@@ -45,3 +45,15 @@ def test_upstream_side_of_bridge_is_ambiguous():
 def test_across_is_not_upstream():
     kinds = [d.kind for d in parse_description("Looking across the upstream cross section.")]
     assert "upstream" not in kinds
+
+
+@pytest.mark.parametrize("desc", [
+    "Gage is located directly north of the road crossing.",
+    "Camera mounted directly downstream of the bridge, looking across the channel.",
+])
+def test_location_phrases_are_not_view_directions(desc):
+    assert parse_description(desc) == []
+
+
+def test_directed_still_counts_as_a_view_verb():
+    assert stated_azimuth("Camera directed northwest over the pool") == 315

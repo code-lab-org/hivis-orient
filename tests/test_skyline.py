@@ -95,3 +95,34 @@ def test_periodic_horizon_is_ambiguous():
     sm = match_skyline(u, v, W, H, hz, SkyGeom(-5.0, 0.4, 0.0, 0.4, 50.0, 1.0, (0.0,), calibrated=True), GRID)
     from hivis_orient.evidence.skyline_dem import MIN_PEAK_MARGIN
     assert sm.peak_margin < MIN_PEAK_MARGIN and not sm.fit_ok
+
+
+def test_horizon_lookup_passes_nan_through():
+    hz = mountain_horizon()
+    out = hz.at(np.array([10.0, np.nan, 370.0]))
+    assert np.isnan(out[1]) and out[0] == out[2]
+
+
+def test_columns_without_rays_do_not_poison_the_likelihood():
+    """Uncalibrated sweep reaching HFOV ~105 deg with k1 = -0.18: edge columns of those
+    configurations have no ray. They score the outlier floor instead of turning the
+    likelihood into NaN, and the yaw is still recovered."""
+    hz = mountain_horizon()
+    truth = Camera.from_hfov(123.0, -5.0, 1.5, 80.0, W, H, k1=-0.10)
+    u, v = extract_skyline(render_sky(truth, hz))
+    geom = SkyGeom(-3.0, 3.0, 0.0, 2.0, 90.0, 15.0, (0.0, -0.18))
+    sm = match_skyline(u, v, W, H, hz, geom, GRID)
+    assert np.isfinite(sm.ll_yaw).all() and np.isfinite(sm.n_eff)
+    assert angdiff(sm.yaw, 123.0) < 2.0
+
+
+def test_cached_dem_is_not_cleaned_twice(tmp_path):
+    from hivis_orient.api.dem import _clean, fetch_dem
+    z = np.zeros((40, 40), np.float32)
+    z[20, 20] = -9999.0                              # one fill value -> NaN with a 2 px rim
+    clean = _clean(z)
+    lat, lon, radius, size = 45.0, -120.0, 1000.0, 40
+    np.savez_compressed(tmp_path / f"{lat:.5f}_{lon:.5f}_{int(radius)}_{size}.npz",
+                        z=clean, x0=0.0, y0=0.0, res=50.0, epsg=32611)
+    dem = fetch_dem(lat, lon, radius, size, tmp_path)     # served from the cache, no request
+    assert np.array_equal(np.isnan(dem.z), np.isnan(clean))

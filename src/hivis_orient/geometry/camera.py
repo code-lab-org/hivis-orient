@@ -10,7 +10,10 @@ Conventions
 * Camera frame: x right, y down, z forward. Pixel (u, v) has origin top-left.
 * Focal length ``f`` is in pixels of an image ``width`` x ``height``; the
   principal point is the image centre. Optional radial term ``k1``
-  (x_d = x_n (1 + k1 r^2)) for wide lenses.
+  (x_d = x_n (1 + k1 r^2)) for wide lenses. For barrel distortion (k1 < 0) the
+  model is monotonic only up to r_n^2 = 1 / (-3 k1), so it cannot produce distorted
+  radii beyond (2/3) / sqrt(-3 k1): directions beyond that project to NaN and pixels
+  beyond it have no ray (NaN).
 """
 from __future__ import annotations
 
@@ -34,15 +37,49 @@ def az_el(v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return az, el
 
 
+def rotations(yaw_deg, pitch_deg, roll_deg) -> np.ndarray:
+    """World(ENU)->camera rotations for broadcastable angle arrays. Shape (..., 3, 3);
+    rows are camera x(right), y(down), z(forward) in world."""
+    psi, th, phi = np.broadcast_arrays(*(np.radians(np.asarray(a, dtype=float))
+                                         for a in (yaw_deg, pitch_deg, roll_deg)))
+    sp, cp, st, ct = np.sin(psi), np.cos(psi), np.sin(th), np.cos(th)
+    sf, cf = np.sin(phi)[..., None], np.cos(phi)[..., None]
+    fwd = np.stack([sp * ct, cp * ct, st], axis=-1)
+    right0 = np.stack([cp, -sp, np.zeros_like(psi)], axis=-1)
+    up0 = np.stack([-sp * st, -cp * st, ct], axis=-1)          # right0 x fwd
+    right = cf * right0 + sf * up0
+    up = -sf * right0 + cf * up0
+    return np.stack([right, -up, fwd], axis=-2)
+
+
 def rotation(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
     """World(ENU)->camera rotation; rows are camera x(right), y(down), z(forward) in world."""
-    psi, th, phi = np.radians([yaw_deg, pitch_deg, roll_deg])
-    fwd = np.array([np.sin(psi) * np.cos(th), np.cos(psi) * np.cos(th), np.sin(th)])
-    right0 = np.array([np.cos(psi), -np.sin(psi), 0.0])
-    up0 = np.cross(right0, fwd)
-    right = np.cos(phi) * right0 + np.sin(phi) * up0
-    up = -np.sin(phi) * right0 + np.cos(phi) * up0
-    return np.stack([right, -up, fwd])
+    return rotations(yaw_deg, pitch_deg, roll_deg)
+
+
+def undistort_radius(rd: np.ndarray, k1: float, max_iter: int = 60) -> np.ndarray:
+    """Undistorted radius r_n with r_n (1 + k1 r_n^2) = rd, on the monotonic branch.
+
+    NaN where k1 < 0 and ``rd`` exceeds the largest radius the model can produce.
+    Newton's method from r_n = rd approaches the root from one side without
+    overshooting (the cubic is concave for k1 < 0 and convex for k1 > 0), so it never
+    jumps past the fold the way the plain fixed-point iteration can.
+    """
+    rd = np.asarray(rd, dtype=float)
+    if not k1:
+        return rd.copy()
+    rn = rd.copy()
+    if k1 < 0:
+        rd_max = (2.0 / 3.0) / np.sqrt(-3.0 * k1)
+        rn = np.where(rd <= rd_max, rn, np.nan)
+    for _ in range(max_iter):
+        g = rn * (1.0 + k1 * rn ** 2) - rd
+        dg = np.maximum(1.0 + 3.0 * k1 * rn ** 2, 1e-12)
+        step = g / dg
+        rn = rn - step
+        if not np.nanmax(np.abs(step), initial=0.0) > 1e-13:
+            break
+    return rn
 
 
 def focal_from_hfov(hfov_deg: float, width: float) -> float:
@@ -111,7 +148,12 @@ class Camera:
         xn, yn = pc[:, 0] / zs, pc[:, 1] / zs
         if self.k1:
             r2 = xn ** 2 + yn ** 2
-            xn, yn = xn * (1 + self.k1 * r2), yn * (1 + self.k1 * r2)
+            s = 1 + self.k1 * r2
+            if self.k1 < 0:
+                # past the fold the model maps back inwards: no valid image point
+                with np.errstate(invalid="ignore"):
+                    s = np.where(r2 <= -1.0 / (3.0 * self.k1), s, np.nan)
+            xn, yn = xn * s, yn * s
         uv = np.column_stack([self.cx + self.f * xn, self.cy + self.f * yn])
         return uv, front
 
@@ -125,15 +167,17 @@ class Camera:
                     & (v >= -margin) & (v <= self.height - 1 + margin))
 
     def pixel_rays(self, uv: np.ndarray) -> np.ndarray:
-        """World unit direction for each pixel (N,2) -> (N,3)."""
+        """World unit direction for each pixel (N,2) -> (N,3); NaN rows for pixels the
+        distortion model cannot produce (k1 < 0, beyond the fold radius)."""
         uv = np.atleast_2d(np.asarray(uv, dtype=float))
         xd = (uv[:, 0] - self.cx) / self.f
         yd = (uv[:, 1] - self.cy) / self.f
-        xn, yn = xd.copy(), yd.copy()
+        xn, yn = xd, yd
         if self.k1:
-            for _ in range(20):
-                r2 = xn ** 2 + yn ** 2
-                xn, yn = xd / (1 + self.k1 * r2), yd / (1 + self.k1 * r2)
+            rd = np.hypot(xd, yd)
+            s = undistort_radius(rd, self.k1) / np.where(rd > 0, rd, 1.0)
+            s = np.where(rd > 0, s, 1.0)
+            xn, yn = xd * s, yd * s
         rc = np.column_stack([xn, yn, np.ones_like(xn)])
         rc /= np.linalg.norm(rc, axis=1, keepdims=True)
         return rc @ self.R

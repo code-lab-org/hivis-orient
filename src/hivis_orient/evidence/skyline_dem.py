@@ -92,12 +92,21 @@ def extract_skyline(sky: np.ndarray, overlay: np.ndarray | None = None, min_sky:
 
 
 # --------------------------------------------------------------------------- likelihood
+LL_FLOOR = float(np.log(P_OUTLIER / OUTLIER_SPAN))
+
+
 def column_ll(r: np.ndarray, sigma: float = SIGMA_DEG) -> np.ndarray:
+    """Per-column log-likelihood of residual ``r`` (deg).
+
+    NaN residuals (a column the lens model cannot map to a ray for this geometry) score
+    the outlier floor, the minimum for any residual.
+    """
     g = (1 - P_OBSTRUCT - P_OUTLIER) * np.exp(-0.5 * (r / sigma) ** 2) / (sigma * np.sqrt(2 * np.pi))
     with np.errstate(over="ignore"):
         o = (P_OBSTRUCT / OBSTRUCT_SPAN_DEG) / (1.0 + np.exp(-1.7 * r / sigma)) \
             / (1.0 + np.exp(1.7 * (r - OBSTRUCT_SPAN_DEG) / sigma))
-    return np.log(g + o + P_OUTLIER / OUTLIER_SPAN)
+    ll = np.log(g + o + P_OUTLIER / OUTLIER_SPAN)
+    return np.where(np.isnan(ll), LL_FLOOR, ll)
 
 
 def _samples(mean: float, sd: float, k: int, lo: float = -np.inf, hi: float = np.inf):
@@ -177,7 +186,7 @@ def match_skyline(u: np.ndarray, v: np.ndarray, width: int, height: int, horizon
     cam0 = Camera.from_hfov(0.0, geom.pitch, geom.roll, geom.hfov, width, height, geom.k1[0])
     az0, _ = az_el(cam0.pixel_rays(uv))
     rel0 = wrap180(az0)
-    span = float(np.ptp(rel0))
+    span = float(np.nanmax(rel0) - np.nanmin(rel0)) if np.isfinite(rel0).any() else 0.0
     n = len(u)
     n_eff = float(np.clip(span / DEG_PER_EFFECTIVE_COLUMN, 5, n))
     w = n_eff / n
@@ -204,9 +213,10 @@ def match_skyline(u: np.ndarray, v: np.ndarray, width: int, height: int, horizon
     r = el + delta - hz.at(az_rel + yaw)
     az_true = (az_rel + yaw) % 360.0
 
-    lo, hi = yaw + rel0.min(), yaw + rel0.max()
+    rel_ok = az_rel[np.isfinite(az_rel)]
+    lo, hi = (yaw + wrap180(rel_ok).min(), yaw + wrap180(rel_ok).max()) if rel_ok.size else (yaw, yaw)
     view = hz.at(np.arange(lo, hi + horizon.step, horizon.step))
-    relief = float(np.nanmax(view) - np.nanmin(view)) if view.size else 0.0
+    relief = float(np.nanmax(view) - np.nanmin(view)) if np.isfinite(view).any() else 0.0
     llz = total - total.max()
     far = angdiff(grid, grid[int(np.argmax(total))]) > 15
     margin = float(-llz[far].max()) if far.any() else 0.0

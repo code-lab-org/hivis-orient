@@ -95,3 +95,24 @@ def test_many_random_detections_over_many_days_rejected():
                         "u": rng.uniform(0, 720, n), "v": rng.uniform(0, 540, n)})
     res = calibrate(build_observations(det), 720, 540, PRIOR)
     assert not res.accepted, res.to_dict()
+
+
+def test_near_outliers_do_not_survive_as_inliers():
+    """Detections 4-5 deg off must fall outside the 3 deg tolerance (regression: the refine
+    loop used to stop at the loose 6 deg first-pass tolerance, inflating the RMS so that a
+    clean calibration was rejected)."""
+    rng = np.random.default_rng(1)
+    truth = Camera.from_hfov(200, -5, 1, 70, 1280, 720)
+    rows, t0 = [], pd.Timestamp("2024-01-01", tz="UTC")
+    for k in range(40):
+        az, el = 170 + rng.uniform(0, 60), rng.uniform(2, 25)
+        off = rng.uniform(4.0, 5.0) if k < 6 else 0.0
+        uv, _ = truth.project_azel([az + off], [el])
+        rows.append({"frame": k, "time": t0 + pd.Timedelta(days=k % 10, hours=k), "sun_az": az,
+                     "sun_el": el, "kind": "sun",
+                     "u": uv[0, 0] + rng.normal(0, 1), "v": uv[0, 1] + rng.normal(0, 1)})
+    res = calibrate(build_observations(pd.DataFrame(rows)), 1280, 720, PRIOR)
+    assert res.accepted, res.reason
+    assert res.n_inliers == 34
+    assert res.inliers["err_deg"].max() < 3.0
+    assert abs((res.camera.yaw - 200 + 180) % 360 - 180) < 0.5
