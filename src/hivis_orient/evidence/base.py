@@ -11,6 +11,17 @@ from ..config import Settings
 from ..geometry.circular import information, yaw_grid
 
 
+def gaussian_samples(mean: float, sd: float, k: int, lo: float = -np.inf,
+                     hi: float = np.inf) -> tuple[np.ndarray, np.ndarray]:
+    """``k`` values within +-2 sd (clipped to [lo, hi]) and their normalised log-weights, for
+    marginalising a Gaussian nuisance parameter."""
+    if k <= 1 or sd <= 1e-6:
+        return np.array([mean]), np.array([0.0])
+    z = np.linspace(-2, 2, k)
+    lw = -0.5 * z ** 2
+    return np.clip(mean + z * sd, lo, hi), lw - np.log(np.exp(lw).sum())
+
+
 @dataclass
 class GeometryPrior:
     """Current belief about pitch / roll / HFOV (Gaussian), refined as evidence arrives."""
@@ -24,11 +35,7 @@ class GeometryPrior:
 
     def pitch_samples(self, k: int = 5) -> tuple[np.ndarray, np.ndarray]:
         """Pitch values and normalised log-weights for marginalising nuisance pitch."""
-        if k <= 1 or self.pitch_sd <= 0.5:
-            return np.array([self.pitch]), np.array([0.0])
-        z = np.linspace(-2, 2, k)
-        lw = -0.5 * z ** 2
-        return self.pitch + z * self.pitch_sd, lw - np.log(np.exp(lw).sum())
+        return gaussian_samples(self.pitch, self.pitch_sd, k if self.pitch_sd > 0.5 else 1)
 
 
 @dataclass
@@ -69,11 +76,6 @@ class Context:
     @property
     def size(self) -> tuple[int, int]:
         return self.rgb.shape[2], self.rgb.shape[1]
-
-    @property
-    def scale(self) -> float:
-        """analysis px per native px"""
-        return self.rgb.shape[2] / self.native_size[0]
 
     @property
     def clear(self) -> np.ndarray:

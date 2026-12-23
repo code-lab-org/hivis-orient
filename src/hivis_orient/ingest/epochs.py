@@ -19,8 +19,7 @@ class Alignment:
 @dataclass
 class Epoch:
     index: int
-    days: list = field(default_factory=list)
-    reference: np.ndarray | None = None
+    days: list = field(default_factory=list)     # in the order added; days[0] is the reference
 
     @property
     def start(self):
@@ -37,12 +36,17 @@ def _prep(gray: np.ndarray) -> np.ndarray:
     return clahe.apply(g)
 
 
-def align(a: np.ndarray, b: np.ndarray, mask: np.ndarray | None = None) -> Alignment:
-    """Similarity alignment of two grayscale images via ORB + RANSAC."""
+def orb_features(gray: np.ndarray, mask: np.ndarray | None = None) -> tuple:
+    """ORB (keypoints, descriptors, image shape) of a grayscale image, for :func:`align`."""
     orb = cv2.ORB_create(nfeatures=1500, fastThreshold=10)
     m8 = None if mask is None else (mask > 0).astype(np.uint8) * 255
-    ka, da = orb.detectAndCompute(_prep(a), m8)
-    kb, db = orb.detectAndCompute(_prep(b), m8)
+    kp, desc = orb.detectAndCompute(_prep(gray), m8)
+    return kp, desc, gray.shape
+
+
+def align(a: tuple, b: tuple) -> Alignment:
+    """RANSAC similarity alignment of two images given their :func:`orb_features`."""
+    (ka, da, shape), (kb, db, _) = a, b
     if da is None or db is None or len(ka) < 10 or len(kb) < 10:
         return Alignment(False, 0, np.inf, np.inf, np.nan)
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
@@ -59,7 +63,7 @@ def align(a: np.ndarray, b: np.ndarray, mask: np.ndarray | None = None) -> Align
     scale = float(np.hypot(M[0, 0], M[1, 0]))
     rot = float(np.degrees(np.arctan2(M[1, 0], M[0, 0])))
     # displacement of the image centre
-    h, w = a.shape[:2]
+    h, w = shape[:2]
     c = np.array([w / 2, h / 2, 1.0])
     shift = float(np.linalg.norm(M @ c - c[:2]) / w)
     return Alignment(n_in >= 15, n_in, shift, rot, scale)
@@ -84,19 +88,18 @@ def detect_epochs(day_medians: dict, mask: np.ndarray | None = None) -> tuple[li
     """
     epochs: list[Epoch] = []
     diag: dict = {}
+    feats = {day: orb_features(img, mask) for day, img in day_medians.items()}
     for day in sorted(day_medians):
-        img = day_medians[day]
         if not epochs:
-            epochs.append(Epoch(index=0, days=[day], reference=img))
+            epochs.append(Epoch(index=0, days=[day]))
             diag[str(day)] = {"epoch": 0, "status": "first"}
             continue
         best: tuple[Alignment, Epoch] | None = None
         placed = False
         for ep in [epochs[-1]] + epochs[:-1][::-1]:
             # compare with the epoch reference and its most recent days (seasonally closer)
-            cands = [ep.reference] + [day_medians[d] for d in ep.days[-3:]]
-            for ref in cands:
-                al = align(ref, img, mask)
+            for ref in dict.fromkeys([ep.days[0], *ep.days[-3:]]):
+                al = align(feats[ref], feats[day])
                 if best is None or al.inliers > best[0].inliers:
                     best = (al, ep)
                 if same_view(al):
@@ -111,7 +114,7 @@ def detect_epochs(day_medians: dict, mask: np.ndarray | None = None) -> tuple[li
             continue
         al, _ = best
         if al.ok and al.inliers >= 30:
-            ep = Epoch(index=len(epochs), days=[day], reference=img)
+            ep = Epoch(index=len(epochs), days=[day])
             epochs.append(ep)
             diag[str(day)] = {"epoch": ep.index, "status": "view_change", "inliers": al.inliers,
                               "shift": al.shift_frac, "rot": al.rotation_deg, "scale": al.scale}

@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from scipy.special import logsumexp
 
-from ..geometry.camera import enu_dir, focal_from_hfov, rotation
+from ..geometry.camera import enu_dir, focal_from_hfov, rotations, vp_sin_error
 from .base import Context, Evidence
 
 PI_IN, SIGMA_DEG = 0.25, 2.0
@@ -79,8 +79,7 @@ def yaw_loglik(segments: list[np.ndarray], sun_az: np.ndarray, grid: np.ndarray,
     norm_in = 2.0 / (np.radians(SIGMA_DEG) * np.sqrt(2 * np.pi))  # half-normal density (per rad)
     ll_p = []
     for p in pitches:
-        Rs = np.stack([rotation(y, p, prior.roll) for y in grid])      # (Y,3,3)
-        KR = np.einsum("ij,yjk->yik", K, Rs)
+        KR = np.einsum("ij,yjk->yik", K, rotations(grid, p, prior.roll))  # (Y,3,3)
         ll = np.zeros(len(grid))
         for j, s in enumerate(segments):
             if len(s) == 0:
@@ -89,9 +88,7 @@ def yaw_loglik(segments: list[np.ndarray], sun_az: np.ndarray, grid: np.ndarray,
             mid = (s[:, :2] + s[:, 2:]) / 2                            # (M,2)
             dvec = s[:, 2:] - s[:, :2]
             dvec = dvec / np.linalg.norm(dvec, axis=1, keepdims=True)
-            wv = V[:, None, :2] - V[:, None, 2:3] * mid[None]          # (Y,M,2)
-            wn = np.linalg.norm(wv, axis=2) + 1e-12
-            sin_e = np.abs(dvec[None, :, 0] * wv[..., 1] - dvec[None, :, 1] * wv[..., 0]) / wn
+            sin_e = vp_sin_error(V, mid, dvec)                         # (Y,M)
             e = np.arcsin(np.clip(sin_e, 0, 1))                        # radians, [0, pi/2]
             dens = PI_IN * norm_in * np.exp(-0.5 * (e / np.radians(SIGMA_DEG)) ** 2) \
                 + (1 - PI_IN) / (np.pi / 2)

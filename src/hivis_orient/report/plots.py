@@ -17,7 +17,7 @@ import pandas as pd  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 
 from ..geometry.camera import Camera  # noqa: E402
-from ..geometry.circular import posterior  # noqa: E402
+from ..geometry.circular import posterior, wrap180  # noqa: E402
 from ..geometry.sun import sun_position  # noqa: E402
 
 TEXT, TEXT2, GRID, SURFACE = "#191919", "#666666", "#e0e0e0", "#ffffff"
@@ -139,7 +139,7 @@ def skyline_match(img: np.ndarray, diag: dict, native_size: tuple[int, int], fin
     uv, fr = cam.project_azel(haz, np.nan_to_num(hel, nan=-0.05))
     # only directions near the field of view (cheap guard: behind-camera and far off-axis
     # points are never drawn, whatever the lens model)
-    near = np.abs((haz - sm.yaw + 180) % 360 - 180) <= sm.hfov / 2 + 5
+    near = np.abs(wrap180(haz - sm.yaw)) <= sm.hfov / 2 + 5
     vis = cam.in_view(uv, fr, margin=2) & near
     ax.plot(np.where(vis, uv[:, 0], np.nan), np.where(vis, uv[:, 1], np.nan), color=dem_col, lw=2,
             label="3DEP terrain horizon")
@@ -150,10 +150,10 @@ def skyline_match(img: np.ndarray, diag: dict, native_size: tuple[int, int], fin
     ax.legend(loc="lower right", fontsize=8, labelcolor=TEXT, frameon=True, facecolor="white", framealpha=0.85)
     ax.set_title(title)
 
-    rel = (haz - sm.yaw + 180) % 360 - 180
+    rel = wrap180(haz - sm.yaw)
     o = np.argsort(rel)
     bx.plot(rel[o], hel[o], color=dem_col, lw=2, label="3DEP terrain horizon")
-    srel = (sm.az - sm.yaw + 180) % 360 - 180
+    srel = wrap180(sm.az - sm.yaw)
     bx.scatter(srel, sm.el, s=10, color=sky_col, label="image skyline (fitted rays)", zorder=3)
     half = sm.hfov / 2
     bx.axvspan(-half, half, color=GRID, alpha=0.5, lw=0, label="field of view")
@@ -176,7 +176,7 @@ def skyline_match(img: np.ndarray, diag: dict, native_size: tuple[int, int], fin
 
 def illumination_curves(diag: dict, yaw: float, path: Path) -> Path:
     """Glare and shadow features against sun azimuth relative to the estimated view azimuth."""
-    rel = (np.asarray(diag["sun_az"]) - yaw + 180) % 360 - 180
+    rel = wrap180(np.asarray(diag["sun_az"]) - yaw)
     el = np.asarray(diag["sun_el"])
     panels = [(k, lab) for k, lab in (("glare", "sky saturation (robust z)"),
                                       ("shadow", "visible shadow fraction")) if diag.get(k) is not None]

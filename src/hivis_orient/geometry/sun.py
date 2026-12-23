@@ -1,7 +1,6 @@
 """Solar ephemeris (NREL SPA via pvlib)."""
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 import pvlib
 
@@ -26,9 +25,3 @@ def daylight_bounds(date_local: pd.Timestamp, tz: str, lat: float, lon: float,
     if len(up) == 0:
         return None
     return up[0] - pd.Timedelta(minutes=step_min), up[-1] + pd.Timedelta(minutes=step_min)
-
-
-def clear_sky_ghi(times, lat: float, lon: float) -> np.ndarray:
-    loc = pvlib.location.Location(lat, lon)
-    cs = loc.get_clearsky(pd.DatetimeIndex(pd.to_datetime(times, utc=True)), model="ineichen")
-    return cs["ghi"].to_numpy()

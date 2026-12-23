@@ -51,6 +51,27 @@ def test_sun_calibration_recovers_camera(yaw, pitch, roll, hfov):
     assert abs(c.hfov - hfov) < 3.0
 
 
+def test_fusion_adds_the_calibration_once_and_leaves_inputs_alone():
+    """fuse() supplies the calibration's yaw term itself, floored at 1 deg, and reports it."""
+    from hivis_orient.evidence.base import Evidence
+    from hivis_orient.fusion.calibrate import EVIDENCE_NAME, CalibResult
+    from hivis_orient.fusion.posterior import fuse
+    from hivis_orient.geometry.circular import vonmises_ll, yaw_grid
+    grid = yaw_grid(1.0)
+    cam = Camera.from_hfov(140, -5, 0, 70, 720, 540)
+    calib = CalibResult(True, cam, {"yaw": 0.2, "pitch": 0.2, "roll": 0.2, "hfov": 0.5}, n_inliers=30)
+    e4 = Evidence("E4_illumination_stats", True, vonmises_ll(grid, 150, 30))
+    raw = e4.ll_yaw.copy()
+    first, again = (fuse(grid, [e4], calib, PRIOR) for _ in range(2))
+    assert np.array_equal(e4.ll_yaw, raw) and first.to_dict() == again.to_dict()
+    assert [e.name for e in first.evidence] == ["E4_illumination_stats", EVIDENCE_NAME]
+    assert np.allclose(first.evidence[-1].ll_yaw, vonmises_ll(grid, 140, 1.0))
+    assert first.confidence == "A" and abs(first.yaw - 140) < 1 and EVIDENCE_NAME in first.modules
+
+    rejected = fuse(grid, [e4], CalibResult(False, None, reason="too few observations"), PRIOR)
+    assert not rejected.modules[EVIDENCE_NAME]["available"] and rejected.geometry_source == PRIOR.source
+
+
 def test_glint_calibration_recovers_downward_camera():
     truth = Camera.from_hfov(170, -25, 0.0, 85, 720, 540)
     det = synth(truth, glint=True, noise_px=3.0)

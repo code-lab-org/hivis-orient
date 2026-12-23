@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Settings
+from .geometry.circular import angdiff
 
 WEST_RELIEF = {"AK", "AZ", "CA", "CO", "ID", "MT", "NM", "NV", "OR", "UT", "WA", "WY"}
 
@@ -84,9 +85,13 @@ def cmd_fetch(args, s: Settings):
     from .ingest.sampler import fetch_camera, summarize_manifest
     nims = NimsClient(s)
     for cid in _read_cams(args):
-        cam = nims.camera(cid)
-        man = fetch_camera(cam, s, nims, refresh=args.refresh)
-        print(cid, summarize_manifest(man))
+        try:
+            cam = nims.camera(cid)
+            if cam is None:
+                raise ValueError(f"unknown camId {cid}")
+            print(cid, summarize_manifest(fetch_camera(cam, s, nims, refresh=args.refresh)))
+        except Exception as e:  # noqa: BLE001 - keep going in batch mode
+            logging.error("%s failed: %s", cid, e)
 
 
 def cmd_analyze(args, s: Settings):
@@ -120,6 +125,9 @@ def cmd_analyze(args, s: Settings):
 def cmd_summarize(args, s: Settings):
     from .report.writer import summary_rows
     df = summary_rows(s.output_dir)
+    if df.empty:
+        print(f"no results in {s.output_dir}")
+        return
     df.to_csv(s.output_dir / "summary.csv", index=False)
     print(df.to_string(max_colwidth=40))
 
@@ -130,6 +138,9 @@ def cmd_validate(args, s: Settings):
     disagreement on a class-A camera warrants a visual check rather than counting as an error."""
     from .report.writer import summary_rows
     df = summary_rows(s.output_dir)
+    if df.empty:
+        print(f"no results in {s.output_dir}")
+        return
     out = []
     for proxy in ("stated_azimuth_deg", "stream_azimuth_deg"):
         v = df[df[proxy].notna() & df["azimuth_deg"].notna()].copy()
@@ -137,7 +148,7 @@ def cmd_validate(args, s: Settings):
             continue
         v["proxy"] = proxy.replace("_azimuth_deg", "")
         v["proxy_azimuth_deg"] = v[proxy]
-        v["err"] = ((v["azimuth_deg"] - v[proxy] + 180) % 360 - 180).abs()
+        v["err"] = angdiff(v["azimuth_deg"], v[proxy])
         out.append(v)
     if not out:
         print("no analysed cameras have a directional proxy")

@@ -118,6 +118,8 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 - `fov_map.png`: view wedge and 95% interval on USGS orthoimagery, with the NHD downstream bearing.
 - `masks.png`, `sun_glint_inliers.csv`.
 
+Re-analysing a camera removes the results of epochs that the new run no longer finds.
+
 `outputs/summary.csv` has one row per camera and epoch. `validation.csv` is written by `validate`.
 
 ## Conventions

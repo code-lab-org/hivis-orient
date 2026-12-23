@@ -1,33 +1,10 @@
 """Anonymous access to the public ``usgs-nims-images`` S3 bucket."""
 from __future__ import annotations
 
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Iterator
 
-from ..config import S3_BASE
 from .http import Http
-
-_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
-
-
-def list_keys(http: Http, prefix: str, start_after: str | None = None,
-              max_keys: int = 1000) -> Iterator[str]:
-    """Yield object keys under a prefix (ListObjectsV2, paginated). Fallback to NIMS listFiles."""
-    token = None
-    while True:
-        params = {"list-type": "2", "prefix": prefix, "max-keys": str(max_keys)}
-        if token:
-            params["continuation-token"] = token
-        elif start_after:
-            params["start-after"] = start_after
-        root = ET.fromstring(http.get(S3_BASE, params=params).content)
-        for c in root.findall("s3:Contents", _NS):
-            yield c.findtext("s3:Key", namespaces=_NS)
-        if root.findtext("s3:IsTruncated", namespaces=_NS) != "true":
-            return
-        token = root.findtext("s3:NextContinuationToken", namespaces=_NS)
 
 
 def download(http: Http, url: str, dest: Path) -> Path:

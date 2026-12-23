@@ -17,9 +17,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
 
-from ..evidence.base import GeometryPrior
+from ..evidence.base import Evidence, GeometryPrior
 from ..geometry.camera import Camera, enu_dir, focal_from_hfov, rotations
+from ..geometry.circular import vonmises_ll
 
+EVIDENCE_NAME = "E2E3_sun_glint_calibration"
+MIN_YAW_SD_DEG = 1.0     # floor of the yaw term: unmodelled lens/timing error
 SIGMA_DEG = {"sun": 0.4, "glint": 1.2, "unknown": 0.8}
 
 
@@ -46,6 +49,14 @@ class CalibResult:
             d["camera"] = self.camera.to_dict()
         return d
 
+    def evidence(self, grid: np.ndarray) -> Evidence:
+        """The calibration as an evidence module; it has a yaw likelihood only when accepted."""
+        ev = Evidence(EVIDENCE_NAME, self.accepted, params=self.to_dict(),
+                      note="accepted" if self.accepted else f"not accepted: {self.reason}")
+        if self.accepted:
+            ev.ll_yaw = vonmises_ll(grid, self.camera.yaw, max(self.sd.get("yaw", 1.0), MIN_YAW_SD_DEG))
+        return ev
+
 
 def build_observations(*frames: pd.DataFrame) -> pd.DataFrame:
     """Combine detection tables into rows with target directions. 'unknown' -> two rows."""
@@ -60,7 +71,7 @@ def build_observations(*frames: pd.DataFrame) -> pd.DataFrame:
                 rows.append({"u": r.u, "v": r.v, "t_az": r.sun_az, "t_el": el, "kind": k,
                              "s_az": r.sun_az, "s_el": r.sun_el,
                              "src_kind": r.kind, "group": f"{r.kind}:{r.frame}:{r.u:.1f}",
-                             "time": r.time, "sigma_deg": SIGMA_DEG[r.kind if r.kind != "unknown" else "unknown"]})
+                             "time": r.time, "sigma_deg": SIGMA_DEG[r.kind]})
     return pd.DataFrame(rows)
 
 
@@ -159,6 +170,10 @@ class _ObsArrays:
         best = np.minimum.reduceat(e[..., self.order], self.starts, axis=-1)
         return inl & (e == best[..., self.gid])
 
+    def n_groups(self, inl: np.ndarray) -> int:
+        """Number of distinct detections among the inliers ``inl``."""
+        return len(np.unique(self.gid[inl]))
+
 
 def _hypothesis_counts(A: _ObsArrays, idx: np.ndarray, f0: float, roll: float, W: int, H: int,
                        tol: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -232,30 +247,15 @@ def permuted(obs: pd.DataFrame, rng) -> pd.DataFrame:
     return out
 
 
-def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
-              min_inliers: int = 5, tol_deg: float = 3.0, seed: int = 0,
-              null_trials: int = 5) -> CalibResult:
-    """Fit the camera to sun/glint observations.
+def _search(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior, tol_deg: float, seed: int):
+    """Largest consistent subset: RANSAC over single-observation hypotheses and an HFOV sweep,
+    then iterated robust refits of the leading hypotheses.
 
-    Acceptance requires (a) the geometric/consistency gates below and (b) a permutation
-    null test: the inlier count must clearly exceed the best count obtained after
-    randomly re-pairing detections with sun positions (``null_trials`` times). The null
-    adapts to each scene's clutter (static highlights, clouds, glitter) and to the number
-    of detections, which a fixed inlier threshold cannot.
-    """
-    if obs is None or obs.empty:
-        return CalibResult(False, None, reason="no observations")
-    obs = obs.reset_index(drop=True)
-    n_groups = obs["group"].nunique()
-    if n_groups < min_inliers:
-        return CalibResult(False, None, n_obs=n_groups, reason="too few observations")
-    rng = np.random.default_rng(seed)
+    Returns (A, best), where best is (x, inlier mask, least_squares result) or None."""
+    A = _ObsArrays(obs)
     idx = np.arange(len(obs))
     if len(idx) > 400:
-        idx = rng.choice(idx, 400, replace=False)
-    A = _ObsArrays(obs)
-
-    # --- RANSAC over single-observation hypotheses and an HFOV sweep -------------
+        idx = np.random.default_rng(seed).choice(idx, 400, replace=False)
     hyps = []
     for hf in HFOV_HYPOTHESES:
         f0 = focal_from_hfov(hf, W)
@@ -263,53 +263,52 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
         hyps.extend(zip(counts.tolist(), yaws.tolist(), pitches.tolist(), [f0] * len(idx)))
     hyps.sort(key=lambda h: -h[0])
 
-    best = None
+    best, best_score = None, None
     tried = set()
     for n_in, yaw, pitch, f0 in hyps[:15]:
         key = (round(yaw / 3), round(pitch / 3), round(f0 / 20))
         if key in tried or n_in < 3:
             continue
         tried.add(key)
-        x = np.array([yaw, pitch, prior.roll, np.log(f0), 0.0])
-        inl = A.best_per_group(A.errors(_camera(x, W, H)), 2 * tol_deg)
-        res, fitted = None, None
-        for it in range(4):
-            if inl.sum() < 3:
-                break
-            res = _fit(A, inl, x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
-            x, fitted = res.x, inl
-            # the first pass gathers inliers at twice the tolerance; stop only once the
-            # set selected at the final tolerance is stable
-            new = A.best_per_group(A.errors(_camera(x, W, H)), tol_deg if it >= 1 else 2 * tol_deg)
-            if it >= 1 and np.array_equal(new, inl):
-                break
-            inl = new
-        if res is None or inl.sum() < 3:
+        fit = _refine(A, np.array([yaw, pitch, prior.roll, np.log(f0), 0.0]), W, H, prior, tol_deg)
+        if fit is None:
             continue
-        if not np.array_equal(inl, fitted):
-            # iterations ran out: refit so the parameters and covariance match `inl`
-            res = _fit(A, inl, x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
-            x = res.x
-        err = A.errors(_camera(x, W, H))
-        score = (int(inl.sum()), -float(np.nanmedian(err[inl])))
-        if best is None or score > best[0]:
-            best = (score, x, inl, res)
-    if best is None:
-        return CalibResult(False, None, n_obs=n_groups, reason="no consistent hypothesis")
+        x, inl, _ = fit
+        score = (int(inl.sum()), -float(np.nanmedian(A.errors(_camera(x, W, H))[inl])))
+        if best is None or score > best_score:
+            best, best_score = fit, score
+    return A, best
 
-    _, x, inl, res = best
-    x[0] %= 360.0
-    cam = _camera(x, W, H)
-    err = A.errors(cam)
-    ib = obs[inl].copy()
-    ib["err_deg"] = err[inl]
-    n_in = int(ib["group"].nunique())
-    span_h = (pd.to_datetime(ib["time"]).max() - pd.to_datetime(ib["time"]).min()).total_seconds() / 3600
-    n_days = pd.to_datetime(ib["time"]).dt.date.nunique()
-    az_span = float(np.ptp(ib["t_az"])) if n_in else 0.0
-    rms = float(np.sqrt(np.mean(ib["err_deg"] ** 2)))
 
-    # covariance from the Jacobian (includes priors), inflated by reduced chi^2
+def _refine(A: _ObsArrays, x: np.ndarray, W: int, H: int, prior: GeometryPrior, tol_deg: float):
+    """Alternate fitting and inlier selection from hypothesis ``x`` until the inlier set is
+    stable. Returns (x, inlier mask, least_squares result), or None if the set collapses."""
+    def fit(x, inl):
+        return _fit(A, inl, x, W, H, prior, fit_k1=inl.sum() >= MIN_INLIERS_K1)
+
+    inl = A.best_per_group(A.errors(_camera(x, W, H)), 2 * tol_deg)
+    res, fitted = None, None
+    for it in range(4):
+        if inl.sum() < 3:
+            return None
+        res, fitted = fit(x, inl), inl
+        x = res.x
+        # the first pass gathers inliers at twice the tolerance; stop only once the
+        # set selected at the final tolerance is stable
+        inl = A.best_per_group(A.errors(_camera(x, W, H)), tol_deg if it >= 1 else 2 * tol_deg)
+        if it >= 1 and np.array_equal(inl, fitted):
+            break
+    if inl.sum() < 3:
+        return None
+    if not np.array_equal(inl, fitted):
+        # iterations ran out: refit so the parameters and covariance match `inl`
+        res = fit(x, inl)
+        x = res.x
+    return x, inl, res
+
+
+def _standard_deviations(x: np.ndarray, res, W: int, H: int) -> dict:
+    """Parameter sds from the Jacobian (includes priors), inflated by reduced chi^2."""
     try:
         J = res.jac
         dof = max(1, J.shape[0] - J.shape[1])
@@ -317,18 +316,65 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
         cov = np.linalg.pinv(J.T @ J) * s2
         sd = np.sqrt(np.clip(np.diag(cov), 0, None))
         # true HFOV depends on log f and k1: propagate their joint covariance numerically
-        g = np.zeros(2)
-        for j, h in ((0, 1e-4), (1, 1e-4)):
+        g, h = np.zeros(2), 1e-4
+        for j in range(2):
             xp, xm = x.copy(), x.copy()
             xp[3 + j] += h
             xm[3 + j] -= h
             g[j] = (_camera(xp, W, H).hfov - _camera(xm, W, H).hfov) / (2 * h)
         dh = float(np.sqrt(max(g @ cov[3:5, 3:5] @ g, 0.0)))
-        sds = {"yaw": float(sd[0]), "pitch": float(sd[1]), "roll": float(sd[2]), "hfov": dh}
+        return {"yaw": float(sd[0]), "pitch": float(sd[1]), "roll": float(sd[2]), "hfov": dh}
     except Exception:  # noqa: BLE001
-        sds = {}
+        return {}
 
-    glint_frac = float((ib["kind"] == "glint").mean()) if n_in else 0.0
+
+def _null_max_inliers(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior, tol_deg: float,
+                      seed: int, trials: int) -> int:
+    """Best inlier count over ``trials`` searches on randomly re-paired detections."""
+    rng = np.random.default_rng(seed + 1)
+    counts = []
+    for k in range(trials):
+        A, best = _search(permuted(obs, rng), W, H, prior, tol_deg, seed + 2 + k)
+        counts.append(0 if best is None else A.n_groups(best[1]))
+    return max(counts)
+
+
+def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
+              min_inliers: int = 5, tol_deg: float = 3.0, seed: int = 0,
+              null_trials: int = 5) -> CalibResult:
+    """Fit the camera to sun/glint observations.
+
+    Acceptance requires (a) the geometric/consistency gates below, (b) a permutation null
+    test: the inlier count must clearly exceed the best count obtained after randomly
+    re-pairing detections with sun positions (``null_trials`` times), and (c) a coherent sun
+    track (:func:`track_coherence`). The null adapts to each scene's clutter (static
+    highlights, clouds, glitter) and to the number of detections, which a fixed inlier
+    threshold cannot.
+    """
+    if obs is None or obs.empty:
+        return CalibResult(False, None, reason="no observations")
+    obs = obs.reset_index(drop=True)
+    n_groups = obs["group"].nunique()
+    if n_groups < min_inliers:
+        return CalibResult(False, None, n_obs=n_groups, reason="too few observations")
+    A, best = _search(obs, W, H, prior, tol_deg, seed)
+    if best is None:
+        return CalibResult(False, None, n_obs=n_groups, reason="no consistent hypothesis")
+
+    x, inl, res = best
+    x[0] %= 360.0
+    cam = _camera(x, W, H)
+    err = A.errors(cam)
+    ib = obs[inl].copy()
+    ib["err_deg"] = err[inl]
+    n_in = A.n_groups(inl)
+    t = pd.to_datetime(ib["time"])
+    span_h = (t.max() - t.min()).total_seconds() / 3600
+    n_days = t.dt.date.nunique()
+    az_span = float(np.ptp(ib["t_az"]))
+    rms = float(np.sqrt(np.mean(ib["err_deg"] ** 2)))
+
+    glint_frac = float((ib["kind"] == "glint").mean())
     # Two acceptance tiers. Small sets must fit tightly; large sets spread over several days
     # and a wide range of solar azimuth are themselves strong protection against a chance
     # alignment, so they tolerate more centroid noise (flare, glitter, residual distortion).
@@ -340,21 +386,15 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
     if broad and not strict:
         rms_max = broad_max
     null_max = None
-    if ok and null_trials > 0 and "s_az" in obs.columns:
-        nrng = np.random.default_rng(seed + 1)
-        null_counts = [calibrate(permuted(obs, nrng), W, H, prior, min_inliers, tol_deg, seed + 2 + k,
-                                 null_trials=0).n_inliers for k in range(null_trials)]
-        null_max = int(max(null_counts))
+    if ok and null_trials > 0:
+        null_max = _null_max_inliers(obs, W, H, prior, tol_deg, seed, null_trials)
         ok = n_in >= max(1.5 * null_max, null_max + 4)
     pairs, coh = track_coherence(ib, cam)
     tracked = pairs >= TRACK_MIN_PAIRS and coh >= TRACK_MIN_COHERENCE
-    if null_trials > 0:          # the nested null fits only count inliers
-        ok = ok and tracked
+    ok = ok and tracked
     reason = "" if ok else (
         f"inliers={n_in} days={n_days} span_h={span_h:.1f} az_span={az_span:.1f} rms={rms:.2f} "
         f"(max {rms_max:.2f}) null_max_inliers={null_max} track_pairs={pairs} "
         f"track_coherence={coh:.2f}" + ("" if tracked else " (no coherent sun track)"))
-    out = CalibResult(ok, cam, sds, n_groups, n_in, rms, ib, reason)
-    out.null_max_inliers = null_max
-    out.track_pairs, out.track_coherence = pairs, coh
-    return out
+    return CalibResult(ok, cam, _standard_deviations(x, res, W, H), n_groups, n_in, rms, ib, reason,
+                       null_max_inliers=null_max, track_pairs=pairs, track_coherence=coh)

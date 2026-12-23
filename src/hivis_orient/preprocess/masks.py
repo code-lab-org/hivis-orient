@@ -6,6 +6,12 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from ..ingest.cache import min_channel
+
+
+def resize_mask(m: np.ndarray, w: int, h: int) -> np.ndarray:
+    return cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+
 
 @dataclass
 class Masks:
@@ -25,9 +31,8 @@ class Masks:
         return ~self.overlay & ~self.sky & ~self.water
 
     def resized(self, w: int, h: int) -> "Masks":
-        def r(m):
-            return cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
-        return Masks(r(self.overlay), r(self.static_sat), r(self.sky), r(self.water), self.seg_source)
+        return Masks(*(resize_mask(m, w, h) for m in (self.overlay, self.static_sat, self.sky, self.water)),
+                     seg_source=self.seg_source)
 
 
 def overlay_mask(gray_stack: np.ndarray) -> np.ndarray:
@@ -60,6 +65,6 @@ def overlay_mask(gray_stack: np.ndarray) -> np.ndarray:
 
 def static_saturation(rgb_stack: np.ndarray, overlay: np.ndarray, frac: float = 0.25,
                       thresh: int = 248) -> np.ndarray:
-    sat = (rgb_stack.min(axis=-1) >= thresh).mean(axis=0) >= frac
+    sat = (min_channel(rgb_stack) >= thresh).mean(axis=0) >= frac
     sat &= ~overlay
     return cv2.dilate(sat.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)

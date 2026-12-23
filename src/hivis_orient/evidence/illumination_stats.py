@@ -23,6 +23,7 @@ import numpy as np
 from scipy.special import logsumexp
 
 from ..geometry.camera import enu_dir
+from ..ingest.cache import min_channel
 from .base import Context, Evidence
 
 GLARE_SIGMA_DEG = 35.0
@@ -35,7 +36,7 @@ def robust_z(x: np.ndarray) -> np.ndarray:
 
 
 def sky_saturation(rgb: np.ndarray, sky: np.ndarray) -> float:
-    return float((rgb.min(axis=2)[sky] >= 250).mean())
+    return float((min_channel(rgb)[sky] >= 250).mean())
 
 
 def _residualize(y: np.ndarray, Z: np.ndarray) -> np.ndarray:

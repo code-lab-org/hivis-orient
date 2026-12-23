@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -12,17 +14,18 @@ from .api.http import Http
 from .api.nims import NimsClient
 from .api.nldi import NldiClient
 from .api.weather import WeatherClient
-from .config import Settings
+from .config import S3_BASE, Settings
 from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, skyline_dem,
                        sun_detect)
 from .evidence.base import Context, Evidence
-from .fusion.calibrate import build_observations, calibrate
-from .fusion.posterior import fuse
+from .fusion.calibrate import CalibResult, build_observations, calibrate
+from .fusion.posterior import Estimate, fuse
 from .geometry.camera import Camera
+from .geometry.circular import angdiff
 from .ingest.cache import read_rgb, to_gray
 from .ingest.epochs import detect_epochs
 from .ingest.sampler import fetch_camera, summarize_manifest
-from .preprocess.masks import Masks, overlay_mask, static_saturation
+from .preprocess.masks import Masks, overlay_mask, resize_mask, static_saturation
 from .preprocess.segment import segment_sky_water
 from .preprocess.shading import compute_shading
 from .report import plots
@@ -33,6 +36,10 @@ log = logging.getLogger(__name__)
 
 MIN_CLEAR_FRAMES = 40
 MIN_CLEAR_DAYS = 3
+
+# every file analyze_epoch / analyze_camera may write to an epoch directory
+EPOCH_FILES = ("orientation.json", "yaw_evidence.png", "sun_track_overlay.png", "illumination_stats.png",
+               "skyline_match.png", "fov_map.png", "masks.png", "sun_glint_inliers.csv")
 
 
 def _load_frames(paths: list[str], width: int, workers: int = 8):
@@ -72,7 +79,8 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
                    refresh: bool = False, make_plots: bool = True) -> list[dict]:
     settings = (settings or Settings()).ensure()
     http = Http(min_interval={"api.waterdata.usgs.gov": settings.min_interval_api,
-                              "archive-api.open-meteo.com": 0.5, "api.water.usgs.gov": 0.25},
+                              "archive-api.open-meteo.com": 0.5, "api.water.usgs.gov": 0.25,
+                              urlparse(S3_BASE).netloc: settings.min_interval_s3},
                 default_interval=0.0)
     nims = NimsClient(settings, http)
     cam = nims.camera(cam_id)
@@ -148,7 +156,28 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
             write_json(out_root / f"epoch{epoch_no}" / "orientation.json", res)
             results.append(res)
             epoch_no += 1
+    analysed = {r["epoch"]["index"] for r in results if not r.get("skipped")}
+    if analysed:
+        _remove_stale_epochs(out_root, analysed)
+    else:
+        # nothing loaded or every epoch was skipped, which a download or weather outage can
+        # cause: keep the earlier results rather than delete them all
+        log.warning("%s: no epoch analysed; keeping the results of earlier runs", cam_id)
     return results
+
+
+def _remove_stale_epochs(out_root: Path, current: set[int]) -> None:
+    """Delete the results of epochs an earlier run found and this one did not, which would
+    otherwise stay in summary.csv. Only files this package writes are removed."""
+    for d in sorted(out_root.glob("epoch*")):
+        m = re.fullmatch(r"epoch(\d+)", d.name)
+        if not m or int(m[1]) in current or not d.is_dir():
+            continue
+        log.info("removing results of a previous run: %s", d)
+        for name in EPOCH_FILES:
+            (d / name).unlink(missing_ok=True)
+        if not any(d.iterdir()):
+            d.rmdir()
 
 
 def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.ndarray,
@@ -166,10 +195,9 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
     h, w = rgb.shape[1:3]
     sky_n, water_n, seg_src = segment_sky_water(ctx.medians) if ctx.medians else (
         np.zeros((H, W), bool), np.zeros((H, W), bool), "none")
-    import cv2
-    rs = lambda m: cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)  # noqa: E731
     ss = static_saturation(rgb, overlay)
-    ctx.masks = Masks(overlay=overlay, static_sat=ss, sky=rs(sky_n) & ~overlay, water=rs(water_n) & ~overlay,
+    ctx.masks = Masks(overlay=overlay, static_sat=ss, sky=resize_mask(sky_n, w, h) & ~overlay,
+                      water=resize_mask(water_n, w, h) & ~overlay,
                       seg_source=seg_src)
     lit = ctx.clear & (frames["sun_el"].to_numpy() > 15)
     ctx.shading = compute_shading(rgb, ctx.masks.ground, lit, groups=frames["date_local"].astype(str).to_numpy())
@@ -185,16 +213,10 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
     obs = build_observations(e2.observations, e3.observations)
     calib = calibrate(obs, W, H, prior)
     e7 = skyline_dem.run(ctx, calib)   # after calibration: uses its geometry when accepted
-    cal_ev = Evidence("E2E3_sun_glint_calibration", calib.accepted, params=calib.to_dict(),
-                      note="accepted" if calib.accepted else f"not accepted: {calib.reason}")
-    if calib.accepted:
-        from .geometry.circular import vonmises_ll
-        cal_ev.ll_yaw = vonmises_ll(ctx.grid, calib.camera.yaw, max(calib.sd.get("yaw", 1.0), 1.0))
-    evidence = [e1, e4, e5, e7]
-    # fuse() adds the calibration term itself from `calib`
-    est = fuse(ctx.grid, evidence, calib, prior, use_prior=use_prior)
-    est.modules[cal_ev.name] = cal_ev.summary(ctx.grid)
+    est = fuse(ctx.grid, [e1, e4, e5, e7], calib, prior, use_prior=use_prior)
     estd = est.to_dict()
+    # report the likelihoods as fused (systematic errors applied), plus the calibration
+    reported = {e.name: e for e in [e1, e2, e3, e4, e5, e6, e7]} | {e.name: e for e in est.evidence}
 
     if calib.accepted:
         final_cam = Camera(est.yaw, calib.camera.pitch, calib.camera.roll, calib.camera.f, W, H,
@@ -209,56 +231,74 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
                 "analysis_size": [w, h], "version": "0.1.0"},
         "estimate": estd,
         "camera_model": final_cam.to_dict(),
-        "evidence": {
-            e.name: {**e.summary(ctx.grid)} for e in [e1, e2, e3, e4, e5, e6, e7]
-        } | {cal_ev.name: est.modules.get(cal_ev.name, cal_ev.summary(ctx.grid))},
+        "evidence": {name: e.summary(ctx.grid) for name, e in reported.items()},
         "modules_vs_final": est.modules,
         "validation": {
             "stated_azimuth_deg": stated,
-            "error_vs_stated_deg": (None if stated is None else
-                                    float(abs((est.yaw - stated + 180) % 360 - 180))),
+            "error_vs_stated_deg": None if stated is None else float(angdiff(est.yaw, stated)),
         },
     }
 
     if make_plots:
-        files = {}
-        curves = {e.name: e.ll_yaw for e in [e1, e4, e5, e7] if e.available and e.ll_yaw is not None}
-        if calib.accepted:
-            curves[cal_ev.name] = cal_ev.ll_yaw
-        try:
-            files["polar"] = plots.polar_yaw(ctx.grid, curves, est.posterior, estd,
-                                             f"{cam_id} (epoch {epoch_no})", out_dir / "yaw_evidence.png").name
-            bg = ctx.medians[0] if ctx.medians else rgb[len(rgb) // 2]
-            year = pd.Timestamp(frames["time"].iloc[-1]).year
-            det = calib.inliers if calib.accepted else None
-            files["sun_overlay"] = plots.sun_overlay(bg, final_cam, float(cam["lat"]), float(cam["lng"]), year,
-                                                     out_dir / "sun_track_overlay.png", det).name
-            if e7.diagnostics.get("fit") is not None:
-                files["skyline"] = plots.skyline_match(bg, e7.diagnostics, (W, H), est.yaw,
-                                                       f"{cam_id} (epoch {epoch_no}): terrain skyline (3DEP)",
-                                                       out_dir / "skyline_match.png").name
-            if e4.available:
-                files["illumination"] = plots.illumination_curves(e4.diagnostics, est.yaw,
-                                                                  out_dir / "illumination_stats.png").name
-            patch = imagery_patch(float(cam["lat"]), float(cam["lng"]), settings)
-            bearings = {}
-            if flow is not None:
-                bearings["downstream flow (NHD)"] = flow.downstream_bearing_deg
-            fm = plots.fov_map(patch, estd, out_dir / "fov_map.png",
-                               f"{cam_id}: view wedge on USGS imagery", bearings)
-            if fm:
-                files["fov_map"] = fm.name
-            _save_masks_png(ctx, out_dir / "masks.png")
-            files["masks"] = "masks.png"
-        except Exception as e:  # noqa: BLE001 - plots must not kill the analysis
-            log.warning("%s: plotting failed: %s", cam_id, e)
-        result["figures"] = files
+        result["figures"] = _save_figures(ctx, est, final_cam, calib, e4, e7, out_dir)
     if calib.inliers is not None:
         calib.inliers.drop(columns=["group"], errors="ignore").to_csv(out_dir / "sun_glint_inliers.csv", index=False)
     return result
 
 
-def _save_masks_png(ctx: Context, path: Path) -> None:
+def _save_figures(ctx: Context, est: Estimate, final_cam: Camera, calib: CalibResult, e4: Evidence,
+                  e7: Evidence, out_dir: Path) -> dict[str, str]:
+    """Write the diagnostic figures; returns {key: file name}. A figure that fails is logged
+    and skipped: it must not stop the analysis or the other figures."""
+    cam_id, lat, lon = ctx.cam["camId"], float(ctx.cam["lat"]), float(ctx.cam["lng"])
+    label = f"{cam_id} (epoch {ctx.epoch_index})"
+    estd = est.to_dict()
+    bg = ctx.medians[0] if ctx.medians else ctx.rgb[len(ctx.rgb) // 2]
+
+    def polar():
+        curves = {e.name: e.ll_yaw for e in est.evidence if e.available and e.ll_yaw is not None}
+        return plots.polar_yaw(ctx.grid, curves, est.posterior, estd, label, out_dir / "yaw_evidence.png")
+
+    def sun_overlay():
+        year = pd.Timestamp(ctx.frames["time"].iloc[-1]).year
+        return plots.sun_overlay(bg, final_cam, lat, lon, year, out_dir / "sun_track_overlay.png",
+                                 calib.inliers if calib.accepted else None)
+
+    def skyline():
+        return plots.skyline_match(bg, e7.diagnostics, ctx.native_size, est.yaw,
+                                   f"{label}: terrain skyline (3DEP)", out_dir / "skyline_match.png")
+
+    def illumination():
+        return plots.illumination_curves(e4.diagnostics, est.yaw, out_dir / "illumination_stats.png")
+
+    def fov_map():
+        bearings = {} if ctx.flow is None else {"downstream flow (NHD)": ctx.flow.downstream_bearing_deg}
+        return plots.fov_map(imagery_patch(lat, lon, ctx.settings), estd, out_dir / "fov_map.png",
+                             f"{cam_id}: view wedge on USGS imagery", bearings)
+
+    def masks():
+        return _save_masks_png(ctx, out_dir / "masks.png")
+
+    draw = {"polar": polar, "sun_overlay": sun_overlay}
+    if e7.diagnostics.get("fit") is not None:
+        draw["skyline"] = skyline
+    if e4.available:
+        draw["illumination"] = illumination
+    draw |= {"fov_map": fov_map, "masks": masks}
+    files = {}
+    for key, fn in draw.items():
+        try:
+            path = fn()
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: figure %s failed: %s", label, key, e)
+            plots.plt.close("all")      # the failed figure is still open
+            continue
+        if path is not None:            # no imagery for fov_map
+            files[key] = path.name
+    return files
+
+
+def _save_masks_png(ctx: Context, path: Path) -> Path:
     import matplotlib.pyplot as plt
     m = ctx.masks
     base = ctx.rgb[len(ctx.rgb) // 2].astype(float) / 255
@@ -279,3 +319,4 @@ def _save_masks_png(ctx: Context, path: Path) -> None:
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
+    return path

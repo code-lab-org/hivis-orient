@@ -29,7 +29,7 @@ def test_recovers_yaw_with_prior_geometry():
     hz = mountain_horizon()
     truth = Camera.from_hfov(123.0, -5.0, 1.5, 80.0, W, H, k1=-0.15)
     u, v = extract_skyline(render_sky(truth, hz))
-    geom = SkyGeom(-3.0, 3.0, 0.0, 2.0, 75.0, 12.0, (0.0, -0.18))
+    geom = SkyGeom(-3.0, 3.0, 0.0, 2.0, 75.0, 12.0, k1=(0.0, -0.18))
     sm = match_skyline(u, v, W, H, hz, geom, GRID)
     assert angdiff(sm.yaw, 123.0) < 1.5
     assert angdiff(GRID[np.argmax(sm.ll_yaw)], 123.0) <= 2
@@ -43,7 +43,7 @@ def test_obstructions_above_terrain_tolerated():
     sky = render_sky(truth, hz)
     sky[:, 40:180] &= np.arange(H)[:, None] < 60          # a tree line well above the terrain
     u, v = extract_skyline(sky)
-    geom = SkyGeom(-8.0, 0.4, 0.0, 0.4, 70.0, 1.0, (0.0,), calibrated=True)
+    geom = SkyGeom(-8.0, 0.4, 0.0, 0.4, 70.0, 1.0, k1=(0.0,), calibrated=True)
     sm = match_skyline(u, v, W, H, hz, geom, GRID)
     assert angdiff(sm.yaw, 250.0) < 1.0
     assert sm.obstructed_frac > 0.25 and sm.violated_frac < 0.05
@@ -92,7 +92,7 @@ def test_periodic_horizon_is_ambiguous():
     hz = Horizon(az, 3.0 + 2.0 * np.sin(np.radians(6 * az)), np.full_like(az, 5000.0), 0.1)  # repeats every 60 deg
     truth = Camera.from_hfov(75.0, -5.0, 0.0, 50.0, W, H)
     u, v = extract_skyline(render_sky(truth, hz))
-    sm = match_skyline(u, v, W, H, hz, SkyGeom(-5.0, 0.4, 0.0, 0.4, 50.0, 1.0, (0.0,), calibrated=True), GRID)
+    sm = match_skyline(u, v, W, H, hz, SkyGeom(-5.0, 0.4, 0.0, 0.4, 50.0, 1.0, k1=(0.0,), calibrated=True), GRID)
     from hivis_orient.evidence.skyline_dem import MIN_PEAK_MARGIN
     assert sm.peak_margin < MIN_PEAK_MARGIN and not sm.fit_ok
 
@@ -110,7 +110,7 @@ def test_columns_without_rays_do_not_poison_the_likelihood():
     hz = mountain_horizon()
     truth = Camera.from_hfov(123.0, -5.0, 1.5, 80.0, W, H, k1=-0.10)
     u, v = extract_skyline(render_sky(truth, hz))
-    geom = SkyGeom(-3.0, 3.0, 0.0, 2.0, 90.0, 15.0, (0.0, -0.18))
+    geom = SkyGeom(-3.0, 3.0, 0.0, 2.0, 90.0, 15.0, k1=(0.0, -0.18))
     sm = match_skyline(u, v, W, H, hz, geom, GRID)
     assert np.isfinite(sm.ll_yaw).all() and np.isfinite(sm.n_eff)
     assert angdiff(sm.yaw, 123.0) < 2.0
@@ -172,7 +172,7 @@ def test_lens_check_passes_a_sharp_mountain_skyline():
     hz = mountain_horizon()
     truth = Camera.from_hfov(290.0, -14.0, 3.0, 104.0, W, H, k1=-0.45)
     u, v = extract_skyline(render_sky(truth, hz))
-    geom = SkyGeom(-14.0, 0.3, 3.0, 0.4, 104.0, 0.7, (-0.45,), calibrated=True)
+    geom = SkyGeom(-14.0, 0.3, 3.0, 0.4, 104.0, 0.7, k1=(-0.45,), calibrated=True)
     sm = check_lens(match_skyline(u, v, W, H, hz, geom, GRID), u, v, W, H, hz, geom, GRID)
     assert sm.lens_shift < 2.0 and sm.lens_margin > 20
     assert sm.lens_robust and sm.fit_ok and angdiff(sm.yaw, 290.0) < 1.0
@@ -185,7 +185,7 @@ def test_lens_check_flags_a_smooth_low_relief_bluff():
     hz = _bluff_horizon()
     truth = Camera.from_hfov(290.0, -14.0, 3.0, 104.0, W, H, k1=-0.45)
     u, v = extract_skyline(render_sky(truth, hz))
-    geom = SkyGeom(-14.0, 0.3, 3.0, 0.4, 104.0, 0.7, (-0.45,), calibrated=True)
+    geom = SkyGeom(-14.0, 0.3, 3.0, 0.4, 104.0, 0.7, k1=(-0.45,), calibrated=True)
     sm = check_lens(match_skyline(u, v, W, H, hz, geom, GRID), u, v, W, H, hz, geom, GRID)
     assert sm.relief_in_view >= USE_RELIEF_DEG        # passes the relief rule on its own
     assert not sm.lens_robust and not sm.fit_ok
@@ -200,6 +200,40 @@ def test_module_can_widen_its_systematic_error_in_fusion():
     widths = []
     for extra in ({}, {"systematic_sd_deg": 15.0}):
         e = Evidence("E7_skyline_dem", True, vonmises_ll(GRID, 120.0, 1.0), params=dict(extra))
-        fuse(GRID, [e], None, prior)
-        widths.append(credible_arc(GRID, posterior(e.ll_yaw), 0.68)[2])
+        raw = e.ll_yaw.copy()
+        fused = fuse(GRID, [e], None, prior).evidence[0]
+        widths.append(credible_arc(GRID, posterior(fused.ll_yaw), 0.68)[2])
+        assert np.array_equal(e.ll_yaw, raw)              # the input is left untouched
     assert widths[0] < 5 and widths[1] > 12
+
+
+def test_tabulated_likelihood_matches_the_formula():
+    """offset_ll (lookup table) equals column_ll in every column to within one table step
+    (0.005 deg x the steepest slope, 5.2 nats/deg), for offsets that are not multiples of the
+    step, columns without a ray (NaN) and out-of-range residuals; and it sums over columns."""
+    from hivis_orient.evidence.skyline_dem import LL_STEP_DEG, column_ll, offset_ll
+    r = np.random.default_rng(0).normal(0, 3, (20, 50))
+    r[:, 0], r[:, 1], r[:, 2], r[:, 3] = np.nan, 179.0, -1.8e308, np.inf
+    deltas = np.append(np.arange(-0.9371, 1.0, 0.25), [-15.0, 15.0])
+    exact = np.array([column_ll(r + d) for d in deltas])                      # (delta, yaw, col)
+    tab = offset_ll(r.reshape(-1, 1), deltas).reshape(exact.shape)            # one column at a time
+    assert np.abs(tab - exact).max() < 5.3 * LL_STEP_DEG
+    assert np.allclose(offset_ll(r, deltas), tab.sum(axis=2), atol=1e-9)
+
+
+def test_terrain_horizon_is_computed_once_per_camera(tmp_path, monkeypatch):
+    from hivis_orient.api import dem as dem_mod
+    from hivis_orient.config import Settings
+    from hivis_orient.evidence.skyline_dem import terrain_horizon
+    calls = []
+
+    def fake_fetch(lat, lon, radius_m, size, cache_dir, http=None):
+        calls.append(radius_m)
+        x, y = dem_mod.to_utm(lat, lon, 32611)
+        return Dem(np.full((50, 50), 100.0, np.float32), x - radius_m, y + radius_m, radius_m / 25, 32611)
+    monkeypatch.setattr(dem_mod, "fetch_dem", fake_fetch)
+    first = terrain_horizon(45.0, -118.0, Settings(tmp_path / "a", tmp_path / "o"))
+    assert terrain_horizon(45.0, -118.0, Settings(tmp_path / "a", tmp_path / "o")) is first and len(calls) == 2
+    # another camera height or camera is a different horizon
+    assert terrain_horizon(45.0, -118.0, Settings(tmp_path / "a", tmp_path / "o", camera_height_m=9.0)) is not first
+    assert terrain_horizon(45.0, -118.1, Settings(tmp_path / "a", tmp_path / "o")) is not first

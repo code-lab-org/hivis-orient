@@ -1,7 +1,8 @@
 """Paths, service endpoints, rate limits and analysis defaults.
 
-Every value can be overridden with an environment variable (``HIVIS_*``)
-or by passing a modified :class:`Settings` to pipeline functions.
+The data and output directories and the API key can be set with environment variables
+(``HIVIS_DATA_DIR``, ``HIVIS_OUTPUT_DIR``, ``WATERDATA_API_KEY``); any value can be changed by
+passing a modified :class:`Settings` to pipeline functions.
 """
 from __future__ import annotations
 
@@ -49,7 +50,6 @@ class Settings:
 
     # Analysis
     analysis_width: int = 360         # working width for statistics (px)
-    yaw_step_deg: float = 1.0
     hfov_prior_deg: tuple[float, float] = (75.0, 20.0)   # mean, sd (typical fixed cameras)
     pitch_prior_deg: tuple[float, float] = (-10.0, 15.0)
     roll_prior_deg: tuple[float, float] = (0.0, 3.0)
