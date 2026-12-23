@@ -103,18 +103,25 @@ def test_near_outliers_do_not_survive_as_inliers():
     clean calibration was rejected)."""
     rng = np.random.default_rng(1)
     truth = Camera.from_hfov(200, -5, 1, 70, 1280, 720)
-    rows, t0 = [], pd.Timestamp("2024-01-01", tz="UTC")
-    for k in range(40):
-        az, el = 170 + rng.uniform(0, 60), rng.uniform(2, 25)
-        off = rng.uniform(4.0, 5.0) if k < 6 else 0.0
-        uv, _ = truth.project_azel([az + off], [el])
-        rows.append({"frame": k, "time": t0 + pd.Timedelta(days=k % 10, hours=k), "sun_az": az,
-                     "sun_el": el, "kind": "sun",
-                     "u": uv[0, 0] + rng.normal(0, 1), "v": uv[0, 1] + rng.normal(0, 1)})
+    t = pd.DatetimeIndex(np.concatenate([pd.date_range(f"{d} 17:00", f"{d} 23:59", freq="20min", tz="UTC")
+                                         for d in ["2024-11-20", "2024-12-05", "2024-12-21", "2025-01-10"]]))
+    sp = sun_position(t, LAT, LON)
+    uv, fr = truth.project_azel(sp.sun_az.to_numpy(), sp.sun_el.to_numpy())
+    sp = sp[truth.in_view(uv, fr, margin=-20) & (sp.sun_el > 1).to_numpy()]
+    sp = sp.iloc[np.linspace(0, len(sp) - 1, 40).round().astype(int)]
+    bad = set(rng.choice(40, 6, replace=False).tolist())
+    rows = []
+    for k, (ti, r) in enumerate(sp.iterrows()):
+        off = rng.uniform(4.0, 5.0) if k in bad else 0.0
+        uvk, _ = truth.project_azel([r.sun_az + off], [r.sun_el])
+        rows.append({"frame": k, "time": ti, "sun_az": r.sun_az, "sun_el": r.sun_el, "kind": "sun",
+                     "u": uvk[0, 0] + rng.normal(0, 1), "v": uvk[0, 1] + rng.normal(0, 1)})
     res = calibrate(build_observations(pd.DataFrame(rows)), 1280, 720, PRIOR)
     assert res.accepted, res.reason
     assert res.n_inliers == 34
     assert res.inliers["err_deg"].max() < 3.0
+    from hivis_orient.fusion.calibrate import TRACK_MIN_PAIRS
+    assert res.track_pairs >= TRACK_MIN_PAIRS and res.track_coherence > 0.9
     assert abs((res.camera.yaw - 200 + 180) % 360 - 180) < 0.5
 
 
@@ -135,3 +142,23 @@ def test_fit_stays_finite_past_the_lens_fold():
     assert not np.isfinite(Camera(200, -5, 0, cam.f, W, H, k1=K1_BOUNDS[0]).pixel_rays([[2, 2]])).all()
     res = _fit(A, sel, x0, W, H, PRIOR, fit_k1=True)
     assert np.isfinite(res.x).all() and np.isfinite(res.fun).all()
+
+
+def test_isolated_detections_without_a_sun_track_are_rejected():
+    """One detection per day tests positions only: even an exact fit is not accepted without
+    visible sun motion between consecutive detections."""
+    truth = Camera.from_hfov(200, -5, 1, 70, 1280, 720)
+    days = pd.date_range("2024-10-01", periods=90, freq="2D", tz="UTC")
+    t = pd.DatetimeIndex([d + pd.Timedelta(minutes=21 * 60 + 30 * (i % 4)) for i, d in enumerate(days)])
+    sp = sun_position(t, LAT, LON)
+    uv, fr = truth.project_azel(sp.sun_az.to_numpy(), sp.sun_el.to_numpy())
+    vis = truth.in_view(uv, fr) & (sp.sun_el > 1).to_numpy()
+    rows = [{"frame": k, "time": ti, "sun_az": r.sun_az, "sun_el": r.sun_el, "kind": "sun",
+             "u": u, "v": v} for k, ((ti, r), (u, v)) in enumerate(zip(sp[vis].iterrows(), uv[vis]))]
+    assert len(rows) >= 10
+    res = calibrate(build_observations(pd.DataFrame(rows)), 1280, 720, PRIOR)
+    assert res.track_pairs == 0
+    assert not res.accepted and "no coherent sun track" in res.reason
+    # every other gate passes: the track check alone rejects it
+    assert res.rms_deg < 1.0 and res.n_inliers >= max(1.5 * res.null_max_inliers, res.null_max_inliers + 4)
+    assert abs((res.camera.yaw - 200 + 180) % 360 - 180) < 1.0   # the geometry itself is fine

@@ -33,10 +33,13 @@ class CalibResult:
     inliers: pd.DataFrame | None = None
     reason: str = ""
     null_max_inliers: int | None = None
+    track_pairs: int = 0                  # consecutive same-day inlier pairs with visible sun motion
+    track_coherence: float = float("nan") # share of those whose image motion follows the prediction
 
     def to_dict(self) -> dict:
         d = {"accepted": self.accepted, "n_obs": self.n_obs, "n_inliers": self.n_inliers,
-             "null_max_inliers": self.null_max_inliers,
+             "null_max_inliers": self.null_max_inliers, "track_pairs": self.track_pairs,
+             "track_coherence": self.track_coherence,
              "rms_deg": self.rms_deg, "reason": self.reason, "sd": self.sd}
         if self.camera is not None:
             d["camera"] = self.camera.to_dict()
@@ -67,6 +70,15 @@ MIN_INLIERS_K1 = 20
 
 HFOV_HYPOTHESES = (45.0, 60.0, 75.0, 90.0, 110.0)
 
+# Sun-track check. A real sun or glint track moves through the image the way the sun moves;
+# isolated detections (one per day, or glitter far apart in time) only test positions, which a
+# flexible camera (roll, f, k1) can fit by chance even when the permutation null is beaten.
+TRACK_MAX_GAP_H = 2.0      # consecutive detections further apart in time are not a pair
+TRACK_MIN_MOVE = 0.02      # predicted motion of at least this fraction of the image width
+TRACK_COS_MIN = 0.5        # a pair "follows" the sun if observed and predicted motion agree this well
+TRACK_MIN_PAIRS = 4
+TRACK_MIN_COHERENCE = 0.7
+
 
 def _camera(x, W, H) -> Camera:
     return Camera(float(x[0]), float(x[1]), float(x[2]), float(np.exp(x[3])), W, H,
@@ -82,6 +94,34 @@ def angular_errors(cam: Camera, obs: pd.DataFrame) -> np.ndarray:
     rays = cam.pixel_rays(obs[["u", "v"]].to_numpy())
     d = enu_dir(obs["t_az"].to_numpy(), obs["t_el"].to_numpy())
     return _angles((rays * d).sum(axis=1))
+
+
+def track_coherence(ib: pd.DataFrame, cam: Camera) -> tuple[int, float]:
+    """(pairs, coherence) for inliers ``ib``: consecutive same-day, same-kind detections whose
+    predicted image motion is visible; coherence is the share whose observed motion points the
+    same way (cosine > ``TRACK_COS_MIN``)."""
+    if ib is None or len(ib) < 2:
+        return 0, float("nan")
+    t = pd.to_datetime(ib["time"], utc=True)
+    uv_p, _ = cam.project_dirs(enu_dir(ib["t_az"].to_numpy(float), ib["t_el"].to_numpy(float)))
+    df = pd.DataFrame({"t": t.to_numpy(), "day": t.dt.date.to_numpy(), "kind": ib["kind"].to_numpy(),
+                       "u": ib["u"].to_numpy(float), "v": ib["v"].to_numpy(float),
+                       "up": uv_p[:, 0], "vp": uv_p[:, 1]}).sort_values("t")
+    cos = []
+    for _, g in df.groupby(["day", "kind"], sort=False):
+        if len(g) < 2:
+            continue
+        gap = np.diff(g["t"].to_numpy()).astype("timedelta64[s]").astype(float) / 3600
+        dp = np.diff(g[["up", "vp"]].to_numpy(), axis=0)
+        do = np.diff(g[["u", "v"]].to_numpy(), axis=0)
+        mp, mo = np.hypot(*dp.T), np.hypot(*do.T)
+        use = (gap <= TRACK_MAX_GAP_H) & np.isfinite(mp) & (mp >= TRACK_MIN_MOVE * cam.width)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            c = (dp * do).sum(axis=1) / (mp * np.maximum(mo, 1e-6))
+        cos.extend(c[use].tolist())
+    if not cos:
+        return 0, float("nan")
+    return len(cos), float(np.mean(np.asarray(cos) > TRACK_COS_MIN))
 
 
 class _ObsArrays:
@@ -283,9 +323,15 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
                                  null_trials=0).n_inliers for k in range(null_trials)]
         null_max = int(max(null_counts))
         ok = n_in >= max(1.5 * null_max, null_max + 4)
+    pairs, coh = track_coherence(ib, cam)
+    tracked = pairs >= TRACK_MIN_PAIRS and coh >= TRACK_MIN_COHERENCE
+    if null_trials > 0:          # the nested null fits only count inliers
+        ok = ok and tracked
     reason = "" if ok else (
         f"inliers={n_in} days={n_days} span_h={span_h:.1f} az_span={az_span:.1f} rms={rms:.2f} "
-        f"(max {rms_max:.2f}) null_max_inliers={null_max}")
+        f"(max {rms_max:.2f}) null_max_inliers={null_max} track_pairs={pairs} "
+        f"track_coherence={coh:.2f}" + ("" if tracked else " (no coherent sun track)"))
     out = CalibResult(ok, cam, sds, n_groups, n_in, rms, ib, reason)
     out.null_max_inliers = null_max
+    out.track_pairs, out.track_coherence = pairs, coh
     return out
