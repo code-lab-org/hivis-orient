@@ -556,12 +556,14 @@ function drawMap(recenter) {
     L.polyline([cam, rc], {color: "#ff7a1a", weight: 1, dashArray: "3 4", interactive: false}).addTo(overlay);
     L.circleMarker(rc, {radius: 6, color: "#ff7a1a", weight: 2, fillColor: "#fff", fillOpacity: 1, interactive: false}).addTo(overlay);
   }
-  const az = parseFloat($("az").value);
+  // a moved camera without a reviewed azimuth keeps the pipeline's azimuth (as the height fit does)
+  const revAz = parseFloat($("az").value);
+  const az = Number.isFinite(revAz) ? revAz : (rc !== cam && it.azimuth != null ? it.azimuth : NaN);
   if (Number.isFinite(az)) {
     const tol = parseFloat($("tol").value);
     L.polygon(wedge(rc, az, hf, R * 0.92), {color: "#ff7a1a", weight: 2, fillOpacity: 0.12, dashArray: "8 5", interactive: false}).addTo(overlay);
     L.polyline([rc, offset(rc[0], rc[1], az, R * 1.12)], {color: "#ff7a1a", weight: 2.5, interactive: false}).addTo(overlay);
-    if (Number.isFinite(tol) && tol > 0)
+    if (Number.isFinite(revAz) && Number.isFinite(tol) && tol > 0)
       L.polyline(arc(rc, az - tol, 2 * tol, R * 1.12), {color: "#ff7a1a", weight: 4, interactive: false}).addTo(overlay);
   }
 }
