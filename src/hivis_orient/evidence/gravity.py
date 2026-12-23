@@ -21,18 +21,29 @@ from .base import Context, Evidence, GeometryPrior
 log = logging.getLogger(__name__)
 
 
+def _import_geocalib():
+    import torch
+    # Recent PyTorch releases dropped TorchScript (torch.jit.script), which GeoCalib applies
+    # as a decorator at import time. Scripting is only an optimization, so run eagerly.
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn=None, *a, **k: fn
+    import geocalib
+    return geocalib
+
+
 @lru_cache(maxsize=1)
 def _geocalib():
-    from geocalib import GeoCalib
-    return GeoCalib()
+    return _import_geocalib().GeoCalib()
 
 
+@lru_cache(maxsize=1)
 def geocalib_available() -> bool:
     try:
-        import geocalib  # noqa: F401
-        import torch  # noqa: F401
+        _import_geocalib()
         return True
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        log.warning("GeoCalib unavailable (%s: %s); E6 falls back to vanishing points / priors",
+                    type(e).__name__, e)
         return False
 
 
