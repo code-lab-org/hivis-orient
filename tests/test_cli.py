@@ -42,6 +42,23 @@ def test_stale_epochs_are_removed_but_other_files_are_kept(tmp_path):
     assert not (tmp_path / "epoch1").exists() and not (tmp_path / "epoch10").exists()
 
 
+def test_a_run_that_analyses_nothing_keeps_earlier_results(tmp_path, monkeypatch, caplog):
+    import pandas as pd
+    out = tmp_path / "o"
+    for name in ("epoch0", "epoch1"):
+        (out / "x" / name).mkdir(parents=True)
+        (out / "x" / name / "orientation.json").write_text("{}")
+    monkeypatch.setattr(pipeline.NimsClient, "camera", lambda self, cid: {"camId": cid})
+    # every frame failed to download, as in an S3 outage
+    monkeypatch.setattr(pipeline, "fetch_camera", lambda *a, **k: pd.DataFrame(
+        {"available": [False, False], "path": [None, None], "date_local": ["2024-06-01"] * 2}))
+    with caplog.at_level(logging.WARNING):
+        assert pipeline.analyze_camera("x", Settings(tmp_path / "d", out), make_plots=False) == []
+    assert "no epoch analysed" in caplog.text
+    assert (out / "x" / "epoch0" / "orientation.json").exists()
+    assert (out / "x" / "epoch1" / "orientation.json").exists()
+
+
 def test_analyze_honours_the_s3_interval(tmp_path, monkeypatch):
     seen = {}
 

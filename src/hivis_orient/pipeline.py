@@ -156,7 +156,13 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
             write_json(out_root / f"epoch{epoch_no}" / "orientation.json", res)
             results.append(res)
             epoch_no += 1
-    _remove_stale_epochs(out_root, {r["epoch"]["index"] for r in results if not r.get("skipped")})
+    analysed = {r["epoch"]["index"] for r in results if not r.get("skipped")}
+    if analysed:
+        _remove_stale_epochs(out_root, analysed)
+    else:
+        # nothing loaded or every epoch was skipped, which a download or weather outage can
+        # cause: keep the earlier results rather than delete them all
+        log.warning("%s: no epoch analysed; keeping the results of earlier runs", cam_id)
     return results
 
 
