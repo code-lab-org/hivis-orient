@@ -205,7 +205,7 @@ def cmd_review(args, s: Settings):
     """Serve the review page for the results in --output-dir."""
     from .review_ui import serve
     serve(s.output_dir, args.reviews, port=args.port, open_browser=not args.no_browser,
-          manifests=s.data_dir / "manifests")
+          manifests=s.data_dir / "manifests", settings=s)
 
 
 def main(argv=None):

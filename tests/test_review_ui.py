@@ -74,3 +74,26 @@ def test_frames(tmp_path):
     assert r["best"] == 0                                                  # clear day before a higher cloudy sun
     assert r["frames"][0]["full"].endswith("/overlay/XX_Cam/f1.jpg") and r["frames"][0]["local"].startswith("2026-01-05 12:00")
     assert review_ui.frames(tmp_path / "missing.parquet", None, None) == {"frames": [], "best": None}
+
+
+def test_flow_route(tmp_path):
+    out, rpath = _fixture(tmp_path)
+    seen = []
+    def flow(it):
+        seen.append(it["_nwis"])
+        return {"downstream": 10.0, "upstream": 190.0, "nearest": [40.1, -105.2], "distance": 5.0, "method": "stub"}
+    items = review_ui.collect(out)
+    items[0]["_nwis"] = "0123"
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), review_ui.make_handler(out.resolve(), rpath, items, flow=flow))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        assert json.loads(urllib.request.urlopen(base + "/api/flow/XX_Cam").read())["upstream"] == 190.0
+        assert json.loads(urllib.request.urlopen(base + "/api/flow/Nope").read()) is None
+        assert seen == ["0123"]
+        items_json = json.loads(urllib.request.urlopen(base + "/api/items").read())["items"]
+        assert all(not k.startswith("_") for k in items_json[0])            # private fields stay on the server
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert review_ui.flow_lookup(None)({"camId": "X"}) is None

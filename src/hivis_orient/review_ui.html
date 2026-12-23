@@ -209,6 +209,7 @@ const FIG_LABELS = {"fov_map.png": "FOV map", "sun_track_overlay.png": "Sun trac
 
 let items = [], rows = [], view = [], cur = -1, dirty = false;
 let fr = {list: [], j: -1, fallback: null, token: 0};      // camera frames of the shown epoch
+let flow = {camId: null, info: null};                       // NHD flow at the shown camera
 const st = {q: "", cls: new Set(), status: "all"};
 const $ = id => document.getElementById(id);
 const key = it => it.camId + "#" + it.epoch;
@@ -299,7 +300,8 @@ function show(it) {
     ["95% interval", it.ci95 ? `${fmt(it.ci95[0], 0)} – ${fmt(it.ci95[1], 0)}` : "—"],
     ["Class / source", `${it.confidence || "—"} · ${it.source || "—"}`],
     ["HFOV", fmt(it.hfov)], ["Elevation / roll", `${fmt(it.elevation)} / ${fmt(it.roll)}`],
-    ["Stated in desc", fmt(it.stated, 0)], ["Stream bearing", fmt(it.stream, 0)],
+    ["Stated in desc", fmt(it.stated, 0)], ["Desc. stream dir.", fmt(it.stream, 0)],
+    ["Upstream (NHD)", flow.camId === it.camId ? flowText(flow.info) : "…"],
     ["Epoch", `${it.start || "?"} → ${it.end || "?"} · ${it.nFrames ?? "?"} frames`],
     ["Position", it.lat == null ? "—" : `${it.lat.toFixed(5)}, ${it.lng.toFixed(5)}`],
   ];
@@ -336,6 +338,24 @@ function show(it) {
   loadForm(it);
   loadFrames(it);                                           // resets the frames before the map redraws
   drawMap(true);
+  loadFlow(it);
+}
+
+// ---------- NHD flow (NLDI flowlines, cached by the pipeline) ----------
+function flowText(f) {
+  return f ? `${fmt(f.upstream, 0)} · river ${f.distance.toFixed(0)} m from camera` : "no NHD flowline";
+}
+async function loadFlow(it) {
+  if (flow.camId !== it.camId) {
+    flow = {camId: it.camId, info: null, pending: true};
+    let info = null;
+    try { info = await fetch(`/api/flow/${encodeURIComponent(it.dir)}`).then(r => r.json()); } catch (e) { /* none */ }
+    if (flow.camId !== it.camId) return;                    // another camera was selected meanwhile
+    flow = {camId: it.camId, info};
+  }
+  const dd = [...$("facts").querySelectorAll("dt")].find(d => d.textContent === "Upstream (NHD)")?.nextElementSibling;
+  if (dd) dd.textContent = flowText(flow.info);
+  drawMap();
 }
 
 // ---------- camera frames (public NIMS S3; manifest-chosen) ----------
@@ -489,7 +509,8 @@ legend.onAdd = () => {
     '<div><i style="background:#fff;outline:1px solid #888"></i>Pipeline 95% interval</div>' +
     '<div><i style="background:#ff7a1a"></i>Reviewed view ± tolerance</div>' +
     '<div><i style="background:#9b59b6"></i>Stated in description</div>' +
-    '<div><i style="background:#16a3a3"></i>Stream (up/downstream)</div>' +
+    '<div><i style="background:#16a3a3"></i>Description: up/downstream</div>' +
+    '<div><i style="background:#3fe0ff;outline:1px solid #0b2530"></i>Upstream (NHD flowline)</div>' +
     '<div><i style="background:#ffcc33"></i>Sun, shown frame</div>';
   return d;
 };
@@ -539,6 +560,16 @@ function drawMap(recenter) {
     if (b == null) continue;
     L.polyline([cam, offset(cam[0], cam[1], b, R * 0.45)], {color: col, weight: 3, interactive: false}).addTo(overlay);
     L.circleMarker(offset(cam[0], cam[1], b, R * 0.45), {radius: 4, color: col, fillOpacity: 1, interactive: false}).addTo(overlay);
+  }
+  const fl = flow.camId === it.camId ? flow.info : null;
+  if (fl) {                                                 // upstream arrow on the river
+    const len = R * 0.7, tail = fl.nearest;                 // from the river point nearest the camera
+    const head = offset(tail[0], tail[1], fl.upstream, len);
+    const barb = a => offset(head[0], head[1], fl.downstream + a, len * 0.2);
+    for (const [col, w] of [["#0b2530", 7], ["#3fe0ff", 3.5]]) {
+      L.polyline([tail, head], {color: col, weight: w, interactive: false}).addTo(overlay);
+      L.polyline([barb(-30), head, barb(30)], {color: col, weight: w, lineJoin: "miter", interactive: false}).addTo(overlay);
+    }
   }
   const f = fr.list[fr.j];
   if (f) {

@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlparse
 import pandas as pd
 
 from . import reviews
-from .config import S3_BASE, USGS_IMAGERY_TILES
+from .config import S3_BASE, USGS_IMAGERY_TILES, Settings
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,33 @@ def frames(manifest: Path, days: list[str] | None, tz: str | None, limit: int = 
     return {"frames": out, "best": list(per_day.index).index(best)}
 
 
+def flow_lookup(settings: Settings | None):
+    """camId -> the NHD flow at the camera (downstream and upstream bearings, nearest flowline
+    point), from NLDI flowlines; cached on disk by the pipeline's runs, fetched on a miss."""
+    if settings is None:
+        return lambda it: None
+    from .api.nldi import NldiClient
+    client, memo, lock = NldiClient(settings), {}, threading.Lock()
+
+    def lookup(it: dict) -> dict | None:
+        cam_id = it["camId"]
+        with lock:
+            if cam_id not in memo:
+                f = None
+                if it.get("_nwis") and it.get("lat") is not None:
+                    try:
+                        f = client.flow_info(str(it["_nwis"]), it["lat"], it["lng"])
+                    except Exception as e:  # noqa: BLE001 - no flow only loses the arrow
+                        log.warning("flow of %s: %s", cam_id, e)
+                memo[cam_id] = None if f is None else {
+                    "downstream": round(f.downstream_bearing_deg, 1),
+                    "upstream": round((f.downstream_bearing_deg + 180) % 360, 1),
+                    "nearest": [f.nearest_lonlat[1], f.nearest_lonlat[0]],
+                    "distance": round(f.distance_to_river_m, 1), "method": f.method}
+            return memo[cam_id]
+    return lookup
+
+
 def collect(output_dir: Path) -> list[dict]:
     """One entry per analysed camera epoch, with what the page shows about it."""
     items = []
@@ -99,15 +126,18 @@ def collect(output_dir: Path) -> list[dict]:
             "stated": (d.get("validation") or {}).get("stated_azimuth_deg"),
             "stream": stream[0] if stream else None,
             "figures": [f for f in FIGURES if (p.parent / f).exists()],
-            "tz": cam.get("tz"), "_days": ep.get("days"),
+            "tz": cam.get("tz"), "_days": ep.get("days"), "_nwis": cam.get("nwisId"),
         })
     for it in items:                       # epochs per camera, to offer "all epochs" sensibly
         it["nEpochs"] = sum(1 for x in items if x["camId"] == it["camId"])
     return items
 
 
-def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifests: Path | None = None):
+def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifests: Path | None = None,
+                 flow=None):
     by_key = {(it["dir"], it["epochDir"]): it for it in items}
+    by_dir = {it["dir"]: it for it in items}
+    flow = flow or (lambda it: None)
     public = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
 
     class Handler(BaseHTTPRequestHandler):
@@ -132,6 +162,9 @@ def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifes
                 return self._send(200, html.encode(), "text/html; charset=utf-8")
             if path == "/api/items":
                 return self._json({"outputDir": str(output_dir), "reviewFile": str(review_path), "items": public})
+            if path.startswith("/api/flow/"):
+                it = by_dir.get(path[len("/api/flow/"):].split("/")[0])
+                return self._json(None if it is None else flow(it))
             if path.startswith("/api/frames/"):
                 it = by_key.get(tuple(path[len("/api/frames/"):].split("/")[:2]))
                 if it is None or manifests is None:
@@ -164,7 +197,7 @@ def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifes
 
 
 def serve(output_dir: Path, review_path: Path | None = None, host: str = "127.0.0.1", port: int = 8765,
-          open_browser: bool = True, manifests: Path | None = None) -> None:
+          open_browser: bool = True, manifests: Path | None = None, settings: Settings | None = None) -> None:
     output_dir = Path(output_dir).resolve()
     review_path = Path(review_path) if review_path else reviews.REVIEWS
     print(f"reading results in {output_dir} ...", flush=True)
@@ -172,7 +205,8 @@ def serve(output_dir: Path, review_path: Path | None = None, host: str = "127.0.
     if not items:
         print(f"no orientation.json under {output_dir}")
         return
-    httpd = ThreadingHTTPServer((host, port), make_handler(output_dir, review_path, items, manifests))
+    httpd = ThreadingHTTPServer((host, port), make_handler(output_dir, review_path, items, manifests,
+                                                           flow_lookup(settings)))
     url = f"http://{host}:{httpd.server_address[1]}/"
     print(f"{len(items)} camera epochs; reviews go to {review_path}\nreview page: {url}  (Ctrl+C to stop)",
           flush=True)

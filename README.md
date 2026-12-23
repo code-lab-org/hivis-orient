@@ -146,7 +146,7 @@ hivis-orient --output-dir outputs_all review          # opens http://127.0.0.1:8
 
 `review` serves a local page, reachable only from this computer. It lists every analysed camera epoch, with filters for confidence class and review state. For each epoch the page shows:
 
-- an interactive map on USGS imagery, with the pipeline's view wedge, its 95% interval, and the stated and stream bearings;
+- an interactive map on USGS imagery, with the pipeline's view wedge, its 95% interval, the bearings stated in the description, and an arrow pointing upstream on the nearest NHD flowline. The flowline comes from NLDI, which has none for Alaska, Hawaii or Puerto Rico;
 - frames from the camera, shown in a "Map + camera" split view or on their own. The page shows one frame per sampled day of the epoch, taken from the frame manifest. It opens on the clear-day frame with the sun highest. Your browser loads each frame at full resolution from the public NIMS S3 bucket, so frames need not be cached locally. The sun's direction for the shown frame is drawn on the map. `[` and `]` step through the frames, and clicking a frame enlarges it. Without a manifest, the page shows the saved median frame from `sun_track_overlay.png` instead;
 - the pipeline's `fov_map.png`;
 - the other figures, which open full size when clicked.
