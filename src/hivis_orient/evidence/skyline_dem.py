@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 from scipy.special import logsumexp
@@ -35,7 +37,7 @@ from scipy.special import logsumexp
 from ..geometry.camera import Camera, az_el
 from ..geometry.circular import angdiff, wrap180
 from ..geometry.horizon import Horizon, horizon_profile
-from .base import Context, Evidence
+from .base import Context, Evidence, GeometryPrior, gaussian_samples
 
 log = logging.getLogger(__name__)
 
@@ -67,14 +69,9 @@ SENSITIVE_SD_DEG = 15.0
 
 
 @dataclass
-class SkyGeom:
-    pitch: float
-    pitch_sd: float
-    roll: float
-    roll_sd: float
-    hfov: float
-    hfov_sd: float
-    k1: tuple = (0.0,)
+class SkyGeom(GeometryPrior):
+    """Camera geometry for the match: a prior, or the sun/glint calibration when accepted."""
+    k1: tuple = (0.0,)           # lens distortion values to marginalise over
     calibrated: bool = False
 
 
@@ -143,22 +140,14 @@ def offset_ll(r: np.ndarray, deltas: np.ndarray) -> np.ndarray:
     return np.stack([np.where(ok, _LL_TABLE[i + s], LL_FLOOR).sum(axis=1) for s in shifts])
 
 
-def _samples(mean: float, sd: float, k: int, lo: float = -np.inf, hi: float = np.inf):
-    if k <= 1 or sd <= 1e-6:
-        return np.array([mean]), np.array([0.0])
-    z = np.linspace(-2, 2, k)
-    lw = -0.5 * z ** 2
-    return np.clip(mean + z * sd, lo, hi), lw - logsumexp(lw)
-
-
 def _configs(g: SkyGeom):
     if g.calibrated:
-        rolls = _samples(g.roll, g.roll_sd, 3 if g.roll_sd > 0.3 else 1)
-        hfovs = _samples(g.hfov, g.hfov_sd, 3 if g.hfov_sd > 0.5 else 1, 20, 150)
+        rolls = gaussian_samples(g.roll, g.roll_sd, 3 if g.roll_sd > 0.3 else 1)
+        hfovs = gaussian_samples(g.hfov, g.hfov_sd, 3 if g.hfov_sd > 0.5 else 1, 20, 150)
         psd = max(g.pitch_sd, 0.3)
     else:
-        rolls = _samples(g.roll, max(g.roll_sd, 1.0), 5)
-        hfovs = _samples(g.hfov, max(g.hfov_sd, 15.0), 7, 25, 130)
+        rolls = gaussian_samples(g.roll, max(g.roll_sd, 1.0), 5)
+        hfovs = gaussian_samples(g.hfov, max(g.hfov_sd, 15.0), 7, 25, 130)
         psd = max(g.pitch_sd, 5.0)   # single-image pitch can be badly off on these scenes
     k1s = np.asarray(g.k1, float)
     lk = np.full(len(k1s), -np.log(len(k1s)))
@@ -293,21 +282,28 @@ def _geometry(ctx: Context, calib) -> SkyGeom:
         c = calib.camera
         sd = calib.sd
         return SkyGeom(c.pitch, float(sd.get("pitch", 0.5)), c.roll, float(sd.get("roll", 0.5)),
-                       c.hfov, float(sd.get("hfov", 1.0)), (c.k1,), calibrated=True)
-    p = ctx.prior
-    return SkyGeom(p.pitch, p.pitch_sd, p.roll, p.roll_sd, p.hfov, p.hfov_sd, K1_UNCALIBRATED)
+                       c.hfov, float(sd.get("hfov", 1.0)), k1=(c.k1,), calibrated=True)
+    return SkyGeom(**vars(ctx.prior), k1=K1_UNCALIBRATED)
 
 
 def terrain_horizon(lat: float, lon: float, settings) -> Horizon:
+    s = settings
+    return _terrain_horizon(lat, lon, s.dem_dir, s.dem_near_radius_m, s.dem_radius_m, s.camera_height_m,
+                            s.dem_min_dist_m)
+
+
+@lru_cache(maxsize=1)      # every view epoch of a camera sees the same terrain
+def _terrain_horizon(lat: float, lon: float, dem_dir: Path, near_radius_m: float, radius_m: float,
+                     camera_height_m: float, min_dist_m: float) -> Horizon:
     from ..api.dem import fetch_dem, grid_bearing_of_north, to_utm
-    near = fetch_dem(lat, lon, settings.dem_near_radius_m, 1000, settings.dem_dir)
-    far = fetch_dem(lat, lon, settings.dem_radius_m, 1250, settings.dem_dir)
+    near = fetch_dem(lat, lon, near_radius_m, 1000, dem_dir)
+    far = fetch_dem(lat, lon, radius_m, 1250, dem_dir)
     x, y = to_utm(lat, lon, near.epsg)
     z_ground = float(near.sample(np.array([x]), np.array([y]))[0])
     if not np.isfinite(z_ground):
         z_ground = float(np.nanmin(near.z)) if np.isfinite(near.z).any() else 0.0
-    return horizon_profile([near, far], x, y, z_ground + settings.camera_height_m,
-                           grid_bearing_of_north(lat, lon, near.epsg), settings.dem_min_dist_m)
+    return horizon_profile([near, far], x, y, z_ground + camera_height_m,
+                           grid_bearing_of_north(lat, lon, near.epsg), min_dist_m)
 
 
 def run(ctx: Context, calib=None) -> Evidence:

@@ -14,14 +14,12 @@ dependencies = [
   "scipy",
   "pandas",
   "pyarrow",
-  "scikit-image",
   "pvlib",
   "shapely",
   "pyproj",
   "requests",
   "matplotlib",
   "pillow",
-  "pyyaml",
   "tqdm",
 ]
 

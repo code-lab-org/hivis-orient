@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from ..geometry.circular import angdiff
 from ..ingest.cache import min_channel, read_rgb
 from . import glint as glint_mod
 from .base import Context, Evidence
@@ -72,7 +73,7 @@ def drop_static(obs: pd.DataFrame, width: int, radius_frac: float = 0.02,
     uv = obs[["u", "v"]].to_numpy()
     az = obs["sun_az"].to_numpy()
     d = np.hypot(uv[:, None, 0] - uv[None, :, 0], uv[:, None, 1] - uv[None, :, 1])
-    daz = np.abs((az[:, None] - az[None, :] + 180) % 360 - 180)
+    daz = angdiff(az[:, None], az[None, :])
     n = ((d < radius_frac * width) & (daz > min_az_diff)).sum(axis=1)
     return obs[n <= max_neighbors].reset_index(drop=True)
 

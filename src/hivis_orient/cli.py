@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Settings
+from .geometry.circular import angdiff
 
 WEST_RELIEF = {"AK", "AZ", "CA", "CO", "ID", "MT", "NM", "NV", "OR", "UT", "WA", "WY"}
 
@@ -147,7 +148,7 @@ def cmd_validate(args, s: Settings):
             continue
         v["proxy"] = proxy.replace("_azimuth_deg", "")
         v["proxy_azimuth_deg"] = v[proxy]
-        v["err"] = ((v["azimuth_deg"] - v[proxy] + 180) % 360 - 180).abs()
+        v["err"] = angdiff(v["azimuth_deg"], v[proxy])
         out.append(v)
     if not out:
         print("no analysed cameras have a directional proxy")

@@ -15,7 +15,8 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from ..geometry.camera import focal_from_hfov, gravity_from_vertical_vp, hfov_from_focal
+from ..geometry.camera import focal_from_hfov, gravity_from_vertical_vp, hfov_from_focal, vp_sin_error
+from ..preprocess.masks import resize_mask
 from .base import Context, Evidence, GeometryPrior
 
 log = logging.getLogger(__name__)
@@ -113,10 +114,7 @@ def vertical_vp(rgb: np.ndarray, exclude: np.ndarray | None = None, max_tilt_deg
         vp = np.cross(lines_h[i], lines_h[j])
         if np.linalg.norm(vp) < 1e-12:
             continue
-        w = vp[None, :2] - vp[2] * mids
-        wn = np.linalg.norm(w, axis=1) + 1e-12
-        sin_e = np.abs(dirs[:, 0] * w[:, 1] - dirs[:, 1] * w[:, 0]) / wn
-        inl = sin_e < np.sin(np.radians(1.5))
+        inl = vp_sin_error(vp, mids, dirs) < np.sin(np.radians(1.5))
         score = float(length[inl].sum())
         if score > best_score:
             best, best_score, best_inl = vp, score, inl
@@ -137,7 +135,7 @@ def run(ctx: Context) -> tuple[Evidence, GeometryPrior]:
     est = []
     W = ctx.medians[0].shape[1]
     H = ctx.medians[0].shape[0]
-    excl = ctx.masks.resized(W, H).overlay if ctx.masks is not None else None
+    excl = resize_mask(ctx.masks.overlay, W, H) if ctx.masks is not None else None
     if geocalib_available():
         for img in ctx.medians:
             try:

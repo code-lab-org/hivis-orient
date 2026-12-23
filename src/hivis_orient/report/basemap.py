@@ -10,6 +10,8 @@ from PIL import Image
 from ..api.http import Http
 from ..config import USGS_IMAGERY_TILES, Settings
 
+TILE = 256      # tile size in pixels
+
 
 def _tile_xy(lat: float, lon: float, z: int) -> tuple[float, float]:
     n = 2 ** z
@@ -26,14 +28,13 @@ def imagery_patch(lat: float, lon: float, settings: Settings, half_m: float = 30
     cache = settings.cache_dir / "tiles"
     x, y = _tile_xy(lat, lon, z)
     mpp = 156543.03392 * math.cos(math.radians(lat)) / 2 ** z
-    r_tiles = int(math.ceil(half_m / (mpp * 256))) + 1
-    tx0, ty0 = int(x) - r_tiles, int(y) - r_tiles
-    size = 2 * r_tiles + 1
-    mosaic = np.zeros((size * 256, size * 256, 3), np.uint8)
+    # crop window in global pixels at this zoom, and the tiles it touches
+    cx, cy, hp = x * TILE, y * TILE, half_m / mpp
+    x0, x1, y0, y1 = (math.floor(v) for v in (cx - hp, cx + hp, cy - hp, cy + hp))
+    patch = np.zeros((y1 - y0, x1 - x0, 3), np.uint8)
     got = 0
-    for i in range(size):
-        for j in range(size):
-            tx, ty = tx0 + i, ty0 + j
+    for tx in range(x0 // TILE, (x1 - 1) // TILE + 1):
+        for ty in range(y0 // TILE, (y1 - 1) // TILE + 1):
             p = cache / f"{z}_{ty}_{tx}.jpg"
             try:
                 if not p.exists():
@@ -41,14 +42,12 @@ def imagery_patch(lat: float, lon: float, settings: Settings, half_m: float = 30
                     r = http.get(USGS_IMAGERY_TILES.format(z=z, y=ty, x=tx))
                     p.write_bytes(r.content)
                 tile = np.asarray(Image.open(io.BytesIO(p.read_bytes())).convert("RGB"))
-                mosaic[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256] = tile
+                # the part of this tile inside the window
+                u0, u1 = max(x0, tx * TILE), min(x1, (tx + 1) * TILE)
+                v0, v1 = max(y0, ty * TILE), min(y1, (ty + 1) * TILE)
+                patch[v0 - y0:v1 - y0, u0 - x0:u1 - x0] = tile[v0 - ty * TILE:v1 - ty * TILE,
+                                                               u0 - tx * TILE:u1 - tx * TILE]
                 got += 1
             except Exception:  # noqa: BLE001 - leave tile black
                 continue
-    if got == 0:
-        return None
-    cx, cy = (x - tx0) * 256, (y - ty0) * 256
-    hp = half_m / mpp
-    x0, x1 = int(max(0, cx - hp)), int(min(mosaic.shape[1], cx + hp))
-    y0, y1 = int(max(0, cy - hp)), int(min(mosaic.shape[0], cy + hp))
-    return mosaic[y0:y1, x0:x1], mpp, (cx - x0, cy - y0)
+    return (patch, mpp, (cx - x0, cy - y0)) if got else None

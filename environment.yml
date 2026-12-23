@@ -8,14 +8,12 @@ dependencies:
   - pandas
   - pyarrow
   - opencv
-  - scikit-image
   - pvlib
   - shapely
   - pyproj
   - requests
   - matplotlib
   - pillow
-  - pyyaml
   - tqdm
   - pytest
   - pip
@@ -23,5 +21,3 @@ dependencies:
       - -e .
 # Optional deep-learning extras (sky/water segmentation, GeoCalib gravity/FOV):
 #   pip install -e .[dl]
-# Optional DEM skyline (phase 4):
-#   pip install -e .[dem]

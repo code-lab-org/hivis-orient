@@ -199,6 +199,13 @@ class Camera:
         return (np.atleast_2d(d_world) @ self.R.T) @ self.K.T
 
 
+def vp_sin_error(vp_h: np.ndarray, mids: np.ndarray, dirs: np.ndarray) -> np.ndarray:
+    """|sin| of the angle between image segments (midpoints and unit directions, (M,2)) and the
+    lines from their midpoints to homogeneous vanishing points (..., 3). Shape (..., M)."""
+    w = vp_h[..., None, :2] - vp_h[..., None, 2:3] * mids
+    return np.abs(dirs[:, 0] * w[..., 1] - dirs[:, 1] * w[..., 0]) / (np.linalg.norm(w, axis=-1) + 1e-12)
+
+
 def gravity_from_vertical_vp(vp_h: np.ndarray, f: float, cx: float, cy: float) -> tuple[float, float]:
     """Pitch and roll (deg) from the homogeneous vertical vanishing point and focal length."""
     Kinv = np.linalg.inv(np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.0]]))

@@ -4,10 +4,6 @@ from __future__ import annotations
 import numpy as np
 
 
-def wrap360(a):
-    return np.mod(a, 360.0)
-
-
 def wrap180(a):
     return (np.asarray(a) + 180.0) % 360.0 - 180.0
 
@@ -43,13 +39,6 @@ def circ_mean(angles_deg, weights=None) -> float:
     a = np.radians(np.asarray(angles_deg, dtype=float))
     w = np.ones_like(a) if weights is None else np.asarray(weights, dtype=float)
     return float(np.degrees(np.arctan2((w * np.sin(a)).sum(), (w * np.cos(a)).sum())) % 360.0)
-
-
-def circ_std(angles_deg, weights=None) -> float:
-    a = np.radians(np.asarray(angles_deg, dtype=float))
-    w = np.ones_like(a) if weights is None else np.asarray(weights, dtype=float)
-    R = np.hypot((w * np.sin(a)).sum(), (w * np.cos(a)).sum()) / w.sum()
-    return float(np.degrees(np.sqrt(-2.0 * np.log(max(R, 1e-12)))))
 
 
 def credible_arc(grid_deg: np.ndarray, p: np.ndarray, mass: float) -> tuple[float, float, float]:

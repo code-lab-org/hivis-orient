@@ -17,14 +17,15 @@ from .api.weather import WeatherClient
 from .config import S3_BASE, Settings
 from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, skyline_dem,
                        sun_detect)
-from .evidence.base import Context
-from .fusion.calibrate import build_observations, calibrate
-from .fusion.posterior import fuse
+from .evidence.base import Context, Evidence
+from .fusion.calibrate import CalibResult, build_observations, calibrate
+from .fusion.posterior import Estimate, fuse
 from .geometry.camera import Camera
+from .geometry.circular import angdiff
 from .ingest.cache import read_rgb, to_gray
 from .ingest.epochs import detect_epochs
 from .ingest.sampler import fetch_camera, summarize_manifest
-from .preprocess.masks import Masks, overlay_mask, static_saturation
+from .preprocess.masks import Masks, overlay_mask, resize_mask, static_saturation
 from .preprocess.segment import segment_sky_water
 from .preprocess.shading import compute_shading
 from .report import plots
@@ -188,10 +189,9 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
     h, w = rgb.shape[1:3]
     sky_n, water_n, seg_src = segment_sky_water(ctx.medians) if ctx.medians else (
         np.zeros((H, W), bool), np.zeros((H, W), bool), "none")
-    import cv2
-    rs = lambda m: cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)  # noqa: E731
     ss = static_saturation(rgb, overlay)
-    ctx.masks = Masks(overlay=overlay, static_sat=ss, sky=rs(sky_n) & ~overlay, water=rs(water_n) & ~overlay,
+    ctx.masks = Masks(overlay=overlay, static_sat=ss, sky=resize_mask(sky_n, w, h) & ~overlay,
+                      water=resize_mask(water_n, w, h) & ~overlay,
                       seg_source=seg_src)
     lit = ctx.clear & (frames["sun_el"].to_numpy() > 15)
     ctx.shading = compute_shading(rgb, ctx.masks.ground, lit, groups=frames["date_local"].astype(str).to_numpy())
@@ -229,48 +229,70 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
         "modules_vs_final": est.modules,
         "validation": {
             "stated_azimuth_deg": stated,
-            "error_vs_stated_deg": (None if stated is None else
-                                    float(abs((est.yaw - stated + 180) % 360 - 180))),
+            "error_vs_stated_deg": None if stated is None else float(angdiff(est.yaw, stated)),
         },
     }
 
     if make_plots:
-        files = {}
-        curves = {e.name: e.ll_yaw for e in est.evidence if e.available and e.ll_yaw is not None}
-        try:
-            files["polar"] = plots.polar_yaw(ctx.grid, curves, est.posterior, estd,
-                                             f"{cam_id} (epoch {epoch_no})", out_dir / "yaw_evidence.png").name
-            bg = ctx.medians[0] if ctx.medians else rgb[len(rgb) // 2]
-            year = pd.Timestamp(frames["time"].iloc[-1]).year
-            det = calib.inliers if calib.accepted else None
-            files["sun_overlay"] = plots.sun_overlay(bg, final_cam, float(cam["lat"]), float(cam["lng"]), year,
-                                                     out_dir / "sun_track_overlay.png", det).name
-            if e7.diagnostics.get("fit") is not None:
-                files["skyline"] = plots.skyline_match(bg, e7.diagnostics, (W, H), est.yaw,
-                                                       f"{cam_id} (epoch {epoch_no}): terrain skyline (3DEP)",
-                                                       out_dir / "skyline_match.png").name
-            if e4.available:
-                files["illumination"] = plots.illumination_curves(e4.diagnostics, est.yaw,
-                                                                  out_dir / "illumination_stats.png").name
-            patch = imagery_patch(float(cam["lat"]), float(cam["lng"]), settings)
-            bearings = {}
-            if flow is not None:
-                bearings["downstream flow (NHD)"] = flow.downstream_bearing_deg
-            fm = plots.fov_map(patch, estd, out_dir / "fov_map.png",
-                               f"{cam_id}: view wedge on USGS imagery", bearings)
-            if fm:
-                files["fov_map"] = fm.name
-            _save_masks_png(ctx, out_dir / "masks.png")
-            files["masks"] = "masks.png"
-        except Exception as e:  # noqa: BLE001 - plots must not kill the analysis
-            log.warning("%s: plotting failed: %s", cam_id, e)
-        result["figures"] = files
+        result["figures"] = _save_figures(ctx, est, final_cam, calib, e4, e7, out_dir)
     if calib.inliers is not None:
         calib.inliers.drop(columns=["group"], errors="ignore").to_csv(out_dir / "sun_glint_inliers.csv", index=False)
     return result
 
 
-def _save_masks_png(ctx: Context, path: Path) -> None:
+def _save_figures(ctx: Context, est: Estimate, final_cam: Camera, calib: CalibResult, e4: Evidence,
+                  e7: Evidence, out_dir: Path) -> dict[str, str]:
+    """Write the diagnostic figures; returns {key: file name}. A figure that fails is logged
+    and skipped: it must not stop the analysis or the other figures."""
+    cam_id, lat, lon = ctx.cam["camId"], float(ctx.cam["lat"]), float(ctx.cam["lng"])
+    label = f"{cam_id} (epoch {ctx.epoch_index})"
+    estd = est.to_dict()
+    bg = ctx.medians[0] if ctx.medians else ctx.rgb[len(ctx.rgb) // 2]
+
+    def polar():
+        curves = {e.name: e.ll_yaw for e in est.evidence if e.available and e.ll_yaw is not None}
+        return plots.polar_yaw(ctx.grid, curves, est.posterior, estd, label, out_dir / "yaw_evidence.png")
+
+    def sun_overlay():
+        year = pd.Timestamp(ctx.frames["time"].iloc[-1]).year
+        return plots.sun_overlay(bg, final_cam, lat, lon, year, out_dir / "sun_track_overlay.png",
+                                 calib.inliers if calib.accepted else None)
+
+    def skyline():
+        return plots.skyline_match(bg, e7.diagnostics, ctx.native_size, est.yaw,
+                                   f"{label}: terrain skyline (3DEP)", out_dir / "skyline_match.png")
+
+    def illumination():
+        return plots.illumination_curves(e4.diagnostics, est.yaw, out_dir / "illumination_stats.png")
+
+    def fov_map():
+        bearings = {} if ctx.flow is None else {"downstream flow (NHD)": ctx.flow.downstream_bearing_deg}
+        return plots.fov_map(imagery_patch(lat, lon, ctx.settings), estd, out_dir / "fov_map.png",
+                             f"{cam_id}: view wedge on USGS imagery", bearings)
+
+    def masks():
+        return _save_masks_png(ctx, out_dir / "masks.png")
+
+    draw = {"polar": polar, "sun_overlay": sun_overlay}
+    if e7.diagnostics.get("fit") is not None:
+        draw["skyline"] = skyline
+    if e4.available:
+        draw["illumination"] = illumination
+    draw |= {"fov_map": fov_map, "masks": masks}
+    files = {}
+    for key, fn in draw.items():
+        try:
+            path = fn()
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: figure %s failed: %s", label, key, e)
+            plots.plt.close("all")      # the failed figure is still open
+            continue
+        if path is not None:            # no imagery for fov_map
+            files[key] = path.name
+    return files
+
+
+def _save_masks_png(ctx: Context, path: Path) -> Path:
     import matplotlib.pyplot as plt
     m = ctx.masks
     base = ctx.rgb[len(ctx.rgb) // 2].astype(float) / 255
@@ -291,3 +313,4 @@ def _save_masks_png(ctx: Context, path: Path) -> None:
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
+    return path
