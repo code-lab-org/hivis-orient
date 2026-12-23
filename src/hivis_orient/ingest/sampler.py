@@ -81,7 +81,14 @@ def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: Weat
     daily = daily_weather(weather, lat, lon, tz, start, wx_end)
     cands = choose_days(daily, settings.clear_days_per_month, settings.overcast_days_per_season)
 
+    # all filenames of the window in a few month-long requests; days are cut out locally
+    listed = nims.list_files_range(cam_id, start - pd.Timedelta(days=1), wx_end + pd.Timedelta(days=2))
+    ftimes = pd.DatetimeIndex([filename_time(f) for f in listed], tz="UTC")
+    order = np.argsort(ftimes.asi8)
+    listed, ftimes = np.asarray(listed, dtype=object)[order], ftimes[order]
+
     rows = []
+    most_files = 0          # most daylight frames found on any listed day (for the log)
     taken: dict[tuple, int] = {}
     per_day: list[int] = []
     mult = 1
@@ -95,7 +102,9 @@ def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: Weat
         bounds = daylight_bounds(pd.Timestamp(date), tz, lat, lon, settings.min_sun_elevation_deg)
         if bounds is None:
             continue
-        files = nims.list_files(cam_id, after=bounds[0], before=bounds[1])
+        lo, hi = ftimes.searchsorted(pd.Timestamp(bounds[0])), ftimes.searchsorted(pd.Timestamp(bounds[1]))
+        files = list(listed[lo:hi])
+        most_files = max(most_files, len(files))
         if len(files) < min_files_per_day:
             continue
         times = pd.DatetimeIndex([filename_time(f) for f in files])
@@ -115,6 +124,8 @@ def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: Weat
         per_day.append(len(df))
         taken[group] = taken.get(group, 0) + 1
     if not rows:
+        log.warning("%s: no sampled day has %d or more daylight frames (at most %d per day)",
+                    cam_id, min_files_per_day, most_files)
         return pd.DataFrame()
     man = pd.concat(rows, ignore_index=True)
     sp = sun_position(man["time"], lat, lon)

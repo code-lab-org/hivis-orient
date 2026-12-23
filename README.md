@@ -54,7 +54,7 @@ hivis-orient batch --states AK,HI --limit 20 --workers 2       # a random subset
 
 - **Selection.** Without `--cams`, `batch` takes every *eligible* camera in the catalog: newest image at most `--active-days` (30) old, located, not hidden, and not pan-tilt-zoom (a moving view has no fixed orientation). `--min-history-days`, `--states` and `--limit` narrow it.
 - **Workers.** Each camera runs in one of `--workers` processes, and models load once per process. `--workers 1` runs in the main process. Request intervals are multiplied by the number of workers and S3 download threads are divided among them, so the batch as a whole sends requests no faster than a single run.
-- **Resuming.** Each camera writes `<output>/<camId>/_status.json` (`ok` or `failed`, with the error, duration and package version) and a `run.log`. A rerun skips finished cameras; `--force` reruns them and `--retry-failed` reruns failures. `batch_status.csv` and `summary.csv` are rewritten at the end, also after Ctrl-C.
+- **Resuming.** Each camera writes `<output>/<camId>/_status.json` and a `run.log`. The status is `ok`, `no_data` or `failed`, with a note or the error, the duration and the package version. `no_data` means no frames could be sampled, for example from a camera that uploads only one image a day (sampling needs at least two daylight frames on a clear day). A rerun skips `ok` and `no_data` cameras; `--force` reruns them and `--retry-failed` reruns failures. `batch_status.csv` and `summary.csv` are rewritten at the end, also after Ctrl-C.
 - **Disk.** A camera's downloaded frames are deleted once it finishes (`--keep-images` keeps them). The frame manifest stays, so a rerun fetches the same frames. DEM grids and map tiles are kept. No new camera starts while free space on the data drive is below `--min-free-gb` (20).
 
 Global options:
@@ -64,7 +64,9 @@ Global options:
 - `--lookback-days` (default 365)
 - `-v` (verbose logging)
 
-The optional `WATERDATA_API_KEY` environment variable takes an api.data.gov key for higher NIMS rate limits. The pipeline works without one.
+Without a key, NIMS allows 2,000 requests per hour per IP address and answers `429 OVER_RATE_LIMIT` beyond that. The pipeline therefore spaces keyless NIMS requests at least 1.9 s apart in aggregate (multiplied by the worker count, per worker), and it lists a camera's frames one calendar month at a time instead of one day at a time. That is about 13 listing requests per camera instead of about 65. A month that hits the listing limit is split in half until it fits. Closed months are cached.
+
+The optional `WATERDATA_API_KEY` environment variable takes your own api.data.gov key, which has a higher limit; NIMS requests are then spaced 0.25 s apart. The pipeline works without one.
 
 ## Data sources (public, no credentials)
 

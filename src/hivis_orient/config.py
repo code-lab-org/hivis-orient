@@ -37,7 +37,10 @@ class Settings:
     waterdata_api_key: str | None = field(default_factory=lambda: os.environ.get("WATERDATA_API_KEY"))
 
     # Politeness: minimum seconds between requests to the same host.
-    min_interval_api: float = 0.25
+    min_interval_api: float = 0.25    # with WATERDATA_API_KEY
+    # Without a key api.waterdata.usgs.gov allows 2000 requests per hour per address (then 429
+    # OVER_RATE_LIMIT): keep below it. Batch mode multiplies this by the number of workers.
+    min_interval_api_keyless: float = 1.9
     min_interval_s3: float = 0.0
     download_workers: int = 8
     # Multiplies every per-host request interval (batch mode sets it to the number of worker
@@ -64,6 +67,11 @@ class Settings:
     dem_near_radius_m: float = 3000.0 # near-field DEM half-width (~6 m pixels)
     dem_min_dist_m: float = 200.0     # ignore terrain closer than this (camera position error)
     camera_height_m: float = 5.0      # assumed camera height above the DEM surface
+
+    @property
+    def nims_interval(self) -> float:
+        """Seconds between NIMS requests from one process (before throttle_scale)."""
+        return self.min_interval_api if self.waterdata_api_key else self.min_interval_api_keyless
 
     @property
     def cache_dir(self) -> Path:

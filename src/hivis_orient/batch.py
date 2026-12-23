@@ -2,7 +2,8 @@
 
 Each camera runs in a worker process (models load once per worker). A camera's outcome is
 written atomically to ``<output>/<camId>/_status.json``; a rerun skips cameras whose status
-is ``ok`` (``--force`` reruns them, ``--retry-failed`` retries failures), so an interrupted
+is ``ok`` or ``no_data`` (``--force`` reruns them, ``--retry-failed`` retries failures), so an
+interrupted
 batch resumes where it stopped. After a camera finishes, its downloaded frames are deleted
 unless ``keep_images``: the frame manifest is kept, so a later rerun downloads the same
 frames again. New cameras are not started while free disk space is below ``min_free_gb``.
@@ -111,7 +112,7 @@ def _worker_init(threads: int) -> None:
 
 def run_one(cam_id: str, settings: Settings, opts: BatchOptions) -> dict:
     """Analyse one camera, write its status file, free its frames. Never raises."""
-    from .pipeline import analyze_camera
+    from .pipeline import NoUsableFrames, analyze_camera
     t0 = time.time()
     out_dir = settings.output_dir / cam_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -130,6 +131,8 @@ def run_one(cam_id: str, settings: Settings, opts: BatchOptions) -> dict:
                    "classes": "".join(sorted(e["confidence"] for e in est))}
         if not est:     # finished, but too little clear-sky data; a retry would not help
             status["note"] = "no epoch with enough clear frames"
+    except NoUsableFrames as e:       # e.g. one image a day: nothing to retry
+        status |= {"status": "no_data", "note": str(e)[:500]}
     except Exception as e:  # noqa: BLE001 - one camera must not stop the batch
         logging.getLogger(__name__).error("%s failed: %s\n%s", cam_id, e, traceback.format_exc())
         status |= {"status": "failed", "error": f"{type(e).__name__}: {e}"[:500]}
@@ -177,7 +180,7 @@ def plan(cam_ids: list[str], settings: Settings, force: bool = False, retry_fail
         st = read_status(settings, c)
         if st is None or force:
             todo.append(c)
-        elif st.get("status") == "ok":
+        elif st.get("status") in ("ok", "no_data"):
             done.append(c)
         elif retry_failed:
             todo.append(c)
@@ -217,7 +220,7 @@ def run_batch(cam_ids: list[str], settings: Settings, workers: int = 4, opts: Ba
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(var, str(threads))   # inherited by the spawned workers
 
-    t0, n_ok, n_fail = time.time(), 0, 0
+    t0, n_ok, n_none, n_fail = time.time(), 0, 0, 0
     queue = list(todo)
     running: dict = {}
     stopped_for_disk = False
@@ -247,13 +250,15 @@ def run_batch(cam_ids: list[str], settings: Settings, workers: int = 4, opts: Ba
                               "version": __version__}
                         _write_status(settings, c, st)
                     n_ok += st.get("status") == "ok"
-                    n_fail += st.get("status") != "ok"
-                    k = n_ok + n_fail
+                    n_none += st.get("status") == "no_data"
+                    n_fail += st.get("status") not in ("ok", "no_data")
+                    k = n_ok + n_none + n_fail
                     rate = (time.time() - t0) / k
                     eta_h = rate * (len(queue) + len(running)) / 3600
-                    detail = st.get("classes", "") if st.get("status") == "ok" else st.get("error", "")[:80]
+                    detail = {"ok": st.get("classes", ""), "no_data": "no usable frames"}.get(
+                        st.get("status"), st.get("error", "")[:80])
                     echo(f"[{k}/{len(todo)}] {c}: {st.get('status')} {st.get('seconds', 0):.0f}s {detail}"
-                         f"  (ok {n_ok}, failed {n_fail}, ETA {eta_h:.1f} h)")
+                         f"  (ok {n_ok}, no data {n_none}, failed {n_fail}, ETA {eta_h:.1f} h)")
         except KeyboardInterrupt:
             echo("interrupted: waiting for running cameras to finish (Ctrl-C again to abort)")
             queue.clear()
@@ -267,6 +272,6 @@ def run_batch(cam_ids: list[str], settings: Settings, workers: int = 4, opts: Ba
             df = summary_rows(settings.output_dir)
             if not df.empty:
                 df.to_csv(settings.output_dir / "summary.csv", index=False)
-    echo(f"batch done in {(time.time() - t0) / 3600:.2f} h: ok {n_ok}, failed {n_fail}"
+    echo(f"batch done in {(time.time() - t0) / 3600:.2f} h: ok {n_ok}, no data {n_none}, failed {n_fail}"
          + (" (stopped early: low disk space)" if stopped_for_disk else ""))
     return status

@@ -34,6 +34,11 @@ from .report.writer import write_json
 
 log = logging.getLogger(__name__)
 
+class NoUsableFrames(RuntimeError):
+    """The camera has no frames the pipeline can use (e.g. one image a day, or too little
+    history); not an error worth retrying."""
+
+
 MIN_CLEAR_FRAMES = 40
 MIN_CLEAR_DAYS = 3
 
@@ -79,7 +84,7 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
                    refresh: bool = False, make_plots: bool = True) -> list[dict]:
     settings = (settings or Settings()).ensure()
     k = settings.throttle_scale
-    http = Http(min_interval={"api.waterdata.usgs.gov": settings.min_interval_api * k,
+    http = Http(min_interval={"api.waterdata.usgs.gov": settings.nims_interval * k,
                               "archive-api.open-meteo.com": 0.5 * k, "api.water.usgs.gov": 0.25 * k,
                               urlparse(S3_BASE).netloc: settings.min_interval_s3 * k},
                 default_interval=0.0)
@@ -90,7 +95,8 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
     log.info("%s: sampling and downloading frames", cam_id)
     man = fetch_camera(cam, settings, nims, WeatherClient(settings, http), http, refresh=refresh)
     if man.empty:
-        raise RuntimeError(f"{cam_id}: no frames could be sampled")
+        raise NoUsableFrames(f"{cam_id}: no frames could be sampled (too few daylight frames per day, "
+                             f"or too little history; see the log)")
     man = man[man["available"]].reset_index(drop=True)
     msum = summarize_manifest(man)
 

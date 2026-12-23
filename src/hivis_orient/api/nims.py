@@ -37,7 +37,8 @@ def iso(ts: pd.Timestamp | datetime) -> str:
 class NimsClient:
     def __init__(self, settings: Settings, http: Http | None = None):
         self.s = settings.ensure()
-        self.http = http or Http(min_interval={"api.waterdata.usgs.gov": settings.min_interval_api})
+        self.http = http or Http(min_interval={
+            "api.waterdata.usgs.gov": settings.nims_interval * settings.throttle_scale})
         self.cache = JsonCache(settings.cache_dir)
 
     def _headers(self) -> dict:
@@ -94,6 +95,29 @@ class NimsClient:
         if cache and closed:
             return self.cache.get_or_fetch(key, lambda: self._get("listFiles", params))
         return self._get("listFiles", params)
+
+    def list_files_range(self, cam_id: str, start: pd.Timestamp, end: pd.Timestamp,
+                         limit: int = 50000) -> list[str]:
+        """Every filename in [start, end), listed one calendar month (UTC) at a time.
+
+        A few month-long requests replace one request per sampled day (the keyless NIMS limit
+        is 2000 requests an hour); month-aligned windows keep the cache keys stable between
+        runs, so closed months are never requested twice. A window that reaches ``limit`` is
+        split in half until it does not."""
+        start, end = pd.Timestamp(start).tz_convert("UTC"), pd.Timestamp(end).tz_convert("UTC")
+        edges = list(pd.date_range(start.tz_localize(None).to_period("M").to_timestamp(), end.tz_localize(None),
+                                   freq="MS", tz="UTC")) + [end]
+        out: list[str] = []
+        todo = [(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+        while todo:
+            a, b = todo.pop(0)
+            files = self.list_files(cam_id, after=a, before=b, limit=limit)
+            if len(files) >= limit and b - a > pd.Timedelta(minutes=10):
+                mid = a + (b - a) / 2
+                todo[:0] = [(a, mid), (mid, b)]
+                continue
+            out.extend(files)
+        return [f for f in dict.fromkeys(out) if start <= filename_time(f) < end]
 
 
 def image_url(cam_id: str, filename: str, variant: str = "720") -> str:

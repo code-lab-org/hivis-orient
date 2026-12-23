@@ -32,12 +32,17 @@ def test_eligible_cameras_filters_inactive_hidden_ptz_and_unlocated():
 def test_plan_skips_finished_and_failed_cameras(settings):
     batch._write_status(settings, "a", {"camId": "a", "status": "ok"})
     batch._write_status(settings, "b", {"camId": "b", "status": "failed"})
-    assert batch.plan(["a", "b", "c"], settings) == (["c"], ["a"], ["b"])
+    batch._write_status(settings, "d", {"camId": "d", "status": "no_data"})
+    assert batch.plan(["a", "b", "c", "d"], settings) == (["c"], ["a", "d"], ["b"])
+    assert batch.plan(["a", "b", "c", "d"], settings, retry_failed=True)[0] == ["b", "c"]
     assert batch.plan(["a", "b", "c"], settings, retry_failed=True)[0] == ["b", "c"]
     assert batch.plan(["a", "b", "c"], settings, force=True)[0] == ["a", "b", "c"]
 
 
 def _fake_analyze(cam_id, settings, use_prior=True, make_plots=True):
+    if cam_id == "daily":
+        from hivis_orient.pipeline import NoUsableFrames
+        raise NoUsableFrames("no frames could be sampled")
     if cam_id == "bad":
         raise RuntimeError("no frames could be sampled")
     return [{"epoch": {"index": 0}, "estimate": {"confidence": "B"}},
@@ -92,3 +97,14 @@ def test_workers_get_scaled_throttles_and_no_progress_bars(settings, monkeypatch
     batch.run_batch(["good"], base, workers=1, echo=lambda *_: None)
     assert seen[0].throttle_scale == 2.0 and seen[0].progress is False
     assert base.progress is True                       # caller's settings untouched
+
+
+def test_cameras_without_usable_frames_are_not_failures(settings, monkeypatch):
+    import hivis_orient.pipeline as pipeline
+    monkeypatch.setattr(pipeline, "analyze_camera", _fake_analyze)
+    lines = []
+    batch.run_batch(["daily"], settings, workers=1, echo=lines.append)
+    st = batch.read_status(settings, "daily")
+    assert st["status"] == "no_data" and "no frames" in st["note"]
+    assert any("no data 1, failed 0" in ln for ln in lines)
+    assert batch.plan(["daily"], settings, retry_failed=True)[0] == []
