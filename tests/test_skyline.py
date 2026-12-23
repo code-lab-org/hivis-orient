@@ -117,12 +117,89 @@ def test_columns_without_rays_do_not_poison_the_likelihood():
 
 
 def test_cached_dem_is_not_cleaned_twice(tmp_path):
-    from hivis_orient.api.dem import _clean, fetch_dem
+    from hivis_orient.api.dem import CACHE_VERSION, _clean, fetch_dem
     z = np.zeros((40, 40), np.float32)
     z[20, 20] = -9999.0                              # one fill value -> NaN with a 2 px rim
     clean = _clean(z)
     lat, lon, radius, size = 45.0, -120.0, 1000.0, 40
-    np.savez_compressed(tmp_path / f"{lat:.5f}_{lon:.5f}_{int(radius)}_{size}.npz",
-                        z=clean, x0=0.0, y0=0.0, res=50.0, epsg=32611)
+    np.savez_compressed(tmp_path / f"{lat:.5f}_{lon:.5f}_{int(radius)}_{size}_v{CACHE_VERSION}.npz",
+                        z=clean, x0=0.0, y0=0.0, res=50.0, epsg=32611, version=CACHE_VERSION)
     dem = fetch_dem(lat, lon, radius, size, tmp_path)     # served from the cache, no request
     assert np.array_equal(np.isnan(dem.z), np.isnan(clean))
+
+
+class _NoHttp:
+    def get(self, *a, **k):
+        raise AssertionError("cache should have been used")
+
+
+class _FakeHttp:
+    """Serves a flat 100 m DEM as a float32 TIFF, counting requests."""
+    calls = 0
+
+    def get(self, url, params=None, timeout=None):
+        import cv2
+        n = int(params["size"].split(",")[0])
+        ok, buf = cv2.imencode(".tiff", np.full((n, n), 100.0, np.float32))
+        type(self).calls += 1
+        return type("R", (), {"content": buf.tobytes(), "headers": {}})()
+
+
+def test_dem_cache_from_an_older_version_is_refetched(tmp_path):
+    """Grids cached by older code (unversioned name, or another version inside) are ignored."""
+    from hivis_orient.api.dem import CACHE_VERSION, fetch_dem
+    lat, lon, radius, size = 45.0, -120.0, 1000.0, 40
+    stale = np.full((size, size), 5000.0, np.float32)
+    np.savez_compressed(tmp_path / f"{lat:.5f}_{lon:.5f}_{int(radius)}_{size}.npz",
+                        z=stale, x0=0.0, y0=0.0, res=50.0, epsg=32611)
+    np.savez_compressed(tmp_path / f"{lat:.5f}_{lon:.5f}_{int(radius)}_{size}_v{CACHE_VERSION}.npz",
+                        z=stale, x0=0.0, y0=0.0, res=50.0, epsg=32611, version=CACHE_VERSION - 1)
+    _FakeHttp.calls = 0
+    dem = fetch_dem(lat, lon, radius, size, tmp_path, http=_FakeHttp())
+    assert _FakeHttp.calls == 1 and np.allclose(dem.z, 100.0)
+    again = fetch_dem(lat, lon, radius, size, tmp_path, http=_NoHttp())   # new file is current
+    assert np.allclose(again.z, 100.0)
+
+
+def _bluff_horizon() -> Horizon:
+    """A single smooth bluff ~2.4 deg high and ~70 deg wide over a flat floodplain."""
+    az = np.arange(0, 360, 0.1)
+    return Horizon(az, 0.2 + 2.4 * np.exp(-0.5 * (angdiff(az, 255.0) / 30.0) ** 2), np.full_like(az, 3000.0), 0.1)
+
+
+def test_lens_check_passes_a_sharp_mountain_skyline():
+    from hivis_orient.evidence.skyline_dem import check_lens
+    hz = mountain_horizon()
+    truth = Camera.from_hfov(290.0, -14.0, 3.0, 104.0, W, H, k1=-0.45)
+    u, v = extract_skyline(render_sky(truth, hz))
+    geom = SkyGeom(-14.0, 0.3, 3.0, 0.4, 104.0, 0.7, (-0.45,), calibrated=True)
+    sm = check_lens(match_skyline(u, v, W, H, hz, geom, GRID), u, v, W, H, hz, geom, GRID)
+    assert sm.lens_shift < 2.0 and sm.lens_margin > 20
+    assert sm.lens_robust and sm.fit_ok and angdiff(sm.yaw, 290.0) < 1.0
+
+
+def test_lens_check_flags_a_smooth_low_relief_bluff():
+    """Fremont-like: a broad bluff can be matched with a confident-looking peak, but the match
+    does not survive a few degrees of HFOV error, so it must not count as a fitted skyline."""
+    from hivis_orient.evidence.skyline_dem import USE_RELIEF_DEG, check_lens
+    hz = _bluff_horizon()
+    truth = Camera.from_hfov(290.0, -14.0, 3.0, 104.0, W, H, k1=-0.45)
+    u, v = extract_skyline(render_sky(truth, hz))
+    geom = SkyGeom(-14.0, 0.3, 3.0, 0.4, 104.0, 0.7, (-0.45,), calibrated=True)
+    sm = check_lens(match_skyline(u, v, W, H, hz, geom, GRID), u, v, W, H, hz, geom, GRID)
+    assert sm.relief_in_view >= USE_RELIEF_DEG        # passes the relief rule on its own
+    assert not sm.lens_robust and not sm.fit_ok
+    assert sm.params()["lens_shift_deg"] is not None and sm.params()["fit_ok"] is False
+
+
+def test_module_can_widen_its_systematic_error_in_fusion():
+    from hivis_orient.evidence.base import Evidence, GeometryPrior
+    from hivis_orient.fusion.posterior import fuse
+    from hivis_orient.geometry.circular import credible_arc, posterior, vonmises_ll
+    prior = GeometryPrior(-5, 3, 0, 3, 70, 15)
+    widths = []
+    for extra in ({}, {"systematic_sd_deg": 15.0}):
+        e = Evidence("E7_skyline_dem", True, vonmises_ll(GRID, 120.0, 1.0), params=dict(extra))
+        fuse(GRID, [e], None, prior)
+        widths.append(credible_arc(GRID, posterior(e.ll_yaw), 0.68)[2])
+    assert widths[0] < 5 and widths[1] > 12

@@ -78,7 +78,9 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
     for e in evidence:
         if e.available and e.ll_yaw is not None and e.name in SYSTEMATIC_SD and "raw_ll" not in e.diagnostics:
             e.diagnostics["raw_ll"] = e.ll_yaw
-            e.ll_yaw = smooth_ll(e.ll_yaw, grid, SYSTEMATIC_SD[e.name])
+            # a module may widen its own systematic error for this camera (E7: lens-sensitive match)
+            sd = max(SYSTEMATIC_SD[e.name], float(e.params.get("systematic_sd_deg", 0.0)))
+            e.ll_yaw = smooth_ll(e.ll_yaw, grid, sd)
     data_ev = [e for e in evidence if e.available and e.ll_yaw is not None and not e.is_prior]
     prior_ev = [e for e in evidence if e.available and e.ll_yaw is not None and e.is_prior]
 

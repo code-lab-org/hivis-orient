@@ -63,7 +63,7 @@ The optional `WATERDATA_API_KEY` environment variable takes an api.data.gov key 
 | USGS National Map `USGSImageryOnly` tiles | orthoimagery for the field-of-view map |
 | USGS 3DEP `3DEPElevation/ImageServer/exportImage` | bare-earth DEM around the camera for E7 (≈6 m to 3 km, ≈40 m to 25 km) |
 
-All requests are cached under `data/`, throttled, and sent with a generic User-Agent.
+All requests are cached under `data/`, throttled, and sent with a generic User-Agent. DEM grids carry a cache version in their file name (`..._v2.npz`), so grids made by older code are fetched again rather than reused.
 
 ## Pipeline
 
@@ -92,14 +92,15 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
    - Yaw only adds a constant to the azimuth of every skyline ray, so the match is a 1-D circular search. Pitch is profiled as an elevation offset. Roll, HFOV and k1 are marginalised over prior samples: tight ones from the sun/glint calibration when it was accepted (E7 runs after it), otherwise broad ones around E6.
    - The likelihood is one-sided. Trees, bridges and buildings may sit anywhere above the bare-earth horizon at no cost, while terrain poking into the sky is penalised.
    - A match is used only if the terrain horizon in the fitted view has at least 2° of relief. Smaller bumps are comparable to the 0.3–0.5° residual floor; tree lines over low bluffs fit them in several directions.
+   - **Lens check:** the match is repeated with the HFOV off by ±5°. On a smooth, low-relief skyline (one broad bluff), the match can slide along the feature to absorb a small error in image scale. In the pilot, Fremont's skyline yaw moved 21° when its calibrated HFOV changed by 4.5°, with a confident-looking peak both times. A match is robust only if its yaw moves 5° or less and its peak margin stays at 6 nats or more. Otherwise E7 is kept as a coarse cue with a 15° systematic error instead of 3°, and it does not count as a fitted skyline.
    - Columns are tempered to one independent column per 5° of skyline. If yaws more than 15° apart fit within 3 nats of each other, the module reports "ambiguous skyline" and is not used. This is common for gentle skylines when HFOV and pitch are unknown.
 5. **Calibration** (`fusion/calibrate.py`):
-   - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals, with weak priors from E6. A radial distortion term `k1` is added once there are 20 or more inliers.
+   - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals. The soft-L1 loss applies to the detections only; the weak priors from E6 stay Gaussian, so the fit cannot discount them as outliers. A radial distortion term `k1` (one-parameter division model, x_n = x_d / (1 + k1 r_d²)) is added once there are 20 or more inliers. Unlike the polynomial model, it gives every pixel up to 90° off-axis a ray, so strong barrel distortion does not fold back inside the frame. The reported HFOV/VFOV is the true angle between the rays through opposite image edges, not the pinhole value 2·atan(W/2f).
    - Acceptance needs consistency (enough inliers, several days, a spread of solar azimuths, a small RMS) **and** a permutation null test. Detections are randomly re-paired with other detections' sun positions and the fit is re-run 5 times. The real inlier count must be at least 1.5× and at least 4 more than the best shuffled count. This rejects static highlights, clouds and glitter, which fit equally well after shuffling.
    - Acceptance also needs a **sun track**: at least 4 pairs of consecutive same-day inliers, at most 2 h apart, where the predicted sun moves visibly (≥ 2% of the image width). At least 70% of these pairs must move through the image in the predicted direction (cosine > 0.5). Isolated detections only test positions, and a flexible camera (roll, focal length, k1) can fit those by chance even when it beats the shuffled fits. Cameras that photograph once or twice a day therefore cannot reach class A from the sun alone.
 6. **Fusion** (`fusion/posterior.py`):
    - Sums the yaw log-likelihoods on a 1° grid, and adds the calibration term (sd ≥ 1°) when that fit is accepted.
-   - Before summing, the statistical modules are convolved with a systematic-error kernel (E7 3°, E5 8°, E4 20°). After tempering for temporal autocorrelation, this stops large frame counts from producing falsely narrow intervals.
+   - Before summing, the statistical modules are convolved with a systematic-error kernel (E7 3°, or 15° when its lens check fails; E5 8°; E4 20°). After tempering for temporal autocorrelation, this stops large frame counts from producing falsely narrow intervals.
    - Confidence classes:
      - **A**: the sun/glint geometric calibration was accepted. A marginal fit, with fewer than twice the permutation-null inliers, also needs an image cue that agrees within 30°; otherwise it is reported as B and flagged.
      - **B**: two or more informative image cues agree with the result, and the 95% interval is ≤ 120° wide.
@@ -140,7 +141,7 @@ The tests cover:
 - the static-highlight filter, and view-epoch splitting (only on confident view changes)
 - synthetic pole-shadow vanishing points
 - the description parser
-- E7: yaw recovery from a synthetic mountain skyline (with unknown pitch, roll, HFOV and distortion, and with a tree line), ambiguity on a periodic horizon, the overlay-aware skyline extraction, and DEM ray marching with grid convergence
+- E7: yaw recovery from a synthetic mountain skyline (with unknown pitch, roll, HFOV and distortion, and with a tree line), ambiguity on a periodic horizon, the lens check (passes a sharp mountain skyline, flags a smooth bluff), the overlay-aware skyline extraction, and DEM ray marching with grid convergence
 
 ## Validation (pilot)
 

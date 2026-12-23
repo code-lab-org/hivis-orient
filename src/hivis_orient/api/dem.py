@@ -19,6 +19,10 @@ log = logging.getLogger(__name__)
 
 VALID_RANGE_M = (-500.0, 9000.0)   # outside this the service's fill values (+-3.4e38, -9999 ...)
 NODATA_RIM_PX = 2                  # pixels next to gaps (coastlines) carry resampling artefacts
+# Bump whenever the request or the cleaning changes what a cached grid holds: the version is
+# part of the file name and is stored in the file, so grids made by older code (e.g. bilinear
+# resampling, no gap rim) are never loaded. v2: nearest-neighbour request + _clean().
+CACHE_VERSION = 2
 
 
 def _clean(z: np.ndarray) -> np.ndarray:
@@ -74,12 +78,14 @@ def fetch_dem(lat: float, lon: float, radius_m: float, size: int, cache_dir: Pat
     """Square DEM of half-width ``radius_m`` centred on the camera, ``size`` x ``size`` pixels."""
     epsg = utm_epsg(lat, lon)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    path = cache_dir / f"{lat:.5f}_{lon:.5f}_{int(radius_m)}_{size}.npz"
+    path = cache_dir / f"{lat:.5f}_{lon:.5f}_{int(radius_m)}_{size}_v{CACHE_VERSION}.npz"
     if path.exists():
         # cached grids were cleaned before saving; cleaning again would widen the NaN rim
         d = np.load(path)
-        return Dem(d["z"].astype(np.float32, copy=False), float(d["x0"]), float(d["y0"]),
-                   float(d["res"]), int(d["epsg"]))
+        if "version" in d.files and int(d["version"]) == CACHE_VERSION:
+            return Dem(d["z"].astype(np.float32, copy=False), float(d["x0"]), float(d["y0"]),
+                       float(d["res"]), int(d["epsg"]))
+        log.warning("ignoring DEM cache %s from another cache version", path.name)
 
     import cv2
     x, y = to_utm(lat, lon, epsg)
@@ -103,6 +109,6 @@ def fetch_dem(lat: float, lon: float, radius_m: float, size: int, cache_dir: Pat
     z = _clean(z)
     res = 2.0 * radius_m / size
     dem = Dem(z, bbox[0], bbox[3], res, epsg)
-    np.savez_compressed(path, z=z, x0=dem.x0, y0=dem.y0, res=res, epsg=epsg)
+    np.savez_compressed(path, z=z, x0=dem.x0, y0=dem.y0, res=res, epsg=epsg, version=CACHE_VERSION)
     log.info("3DEP DEM %.0f km at %.0f m cached (%s)", 2 * radius_m / 1000, res, path.name)
     return dem

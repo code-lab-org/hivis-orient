@@ -27,7 +27,7 @@ coordinates can be tens of metres off (sometimes they are the gauge's).
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.special import logsumexp
@@ -52,7 +52,18 @@ MIN_COLUMNS = 30
 MIN_RELIEF_DEG = 1.0       # terrain horizon flatter than this (in any view-wide window) carries no yaw
 USE_RELIEF_DEG = 2.0       # relief within the fitted view needed to use the match: several times the
                            # 0.3-0.5 deg residual floor, so tree lines over low bluffs do not count
-K1_UNCALIBRATED = (0.0, -0.18)   # pilot sun calibrations gave k1 -0.12 .. -0.26 for HIVIS lenses
+K1_UNCALIBRATED = (0.0, -0.18)   # first-order barrel term typical of HIVIS lenses; division-model sun
+                                 # calibrations of the widest pilot lenses reach -0.4 .. -0.5
+# Lens-model check. On a smooth, low-relief skyline (a broad bluff) the match can slide along
+# the feature to absorb a small error in the scale of the image (HFOV, distortion): the pilot's
+# Fremont skyline moved 21 deg when the calibrated HFOV changed by 4.5 deg, with a confident-
+# looking peak either way. The match is repeated with the HFOV off by +-LENS_CHECK_HFOV_DEG; it
+# is robust only if the yaw stays within LENS_SHIFT_MAX_DEG and the peak margin stays at
+# FIT_OK_MARGIN or more. Otherwise E7 is kept as a coarse cue with a SENSITIVE_SD_DEG systematic
+# error instead of the posterior's default 3 deg.
+LENS_CHECK_HFOV_DEG = 5.0
+LENS_SHIFT_MAX_DEG = 5.0
+SENSITIVE_SD_DEG = 15.0
 
 
 @dataclass
@@ -159,11 +170,21 @@ class SkylineMatch:
     violated_frac: float
     relief_in_view: float
     peak_margin: float
+    lens_shift: float = float("nan")      # largest yaw change with the HFOV off by +-LENS_CHECK_HFOV_DEG
+    lens_margin: float = float("nan")     # smallest peak margin over those perturbed matches
+
+    @property
+    def lens_robust(self) -> bool:
+        """False when the lens check ran and failed; True when it passed or did not run."""
+        if not np.isfinite(self.lens_shift):
+            return True
+        return self.lens_shift <= LENS_SHIFT_MAX_DEG and self.lens_margin >= FIT_OK_MARGIN
 
     @property
     def fit_ok(self) -> bool:
         return (self.matched_frac >= 0.5 and self.violated_frac <= 0.1 and self.n_columns >= 40
-                and self.relief_in_view >= USE_RELIEF_DEG and self.peak_margin >= FIT_OK_MARGIN)
+                and self.relief_in_view >= USE_RELIEF_DEG and self.peak_margin >= FIT_OK_MARGIN
+                and self.lens_robust)
 
     def params(self) -> dict:
         return {"skyline_yaw_deg": round(self.yaw, 2), "skyline_pitch_deg": round(self.pitch, 2),
@@ -171,7 +192,10 @@ class SkylineMatch:
                 "skyline_k1": self.k1, "n_columns": self.n_columns, "n_eff": round(self.n_eff, 1),
                 "matched_frac": round(self.matched_frac, 2), "obstructed_frac": round(self.obstructed_frac, 2),
                 "violated_frac": round(self.violated_frac, 2), "relief_in_view_deg": round(self.relief_in_view, 2),
-                "peak_margin_nats": round(self.peak_margin, 1), "fit_ok": self.fit_ok}
+                "peak_margin_nats": round(self.peak_margin, 1),
+                "lens_shift_deg": None if not np.isfinite(self.lens_shift) else round(self.lens_shift, 1),
+                "lens_margin_nats": None if not np.isfinite(self.lens_margin) else round(self.lens_margin, 1),
+                "fit_ok": self.fit_ok}
 
 
 def match_skyline(u: np.ndarray, v: np.ndarray, width: int, height: int, horizon: Horizon,
@@ -229,6 +253,18 @@ def match_skyline(u: np.ndarray, v: np.ndarray, width: int, height: int, horizon
         obstructed_frac=float(np.mean(r >= 2 * SIGMA_DEG)),
         violated_frac=float(np.mean(r <= -2 * SIGMA_DEG)),
         relief_in_view=relief, peak_margin=margin)
+
+
+def check_lens(sm: SkylineMatch, u: np.ndarray, v: np.ndarray, width: int, height: int,
+               horizon: Horizon, geom: SkyGeom, grid: np.ndarray) -> SkylineMatch:
+    """Repeat the match with the HFOV off by +-LENS_CHECK_HFOV_DEG; record how far the yaw
+    moves and how low the peak margin falls (see LENS_CHECK_HFOV_DEG)."""
+    shifts, margins = [], [sm.peak_margin]
+    for dh in (-LENS_CHECK_HFOV_DEG, LENS_CHECK_HFOV_DEG):
+        alt = match_skyline(u, v, width, height, horizon, replace(geom, hfov=geom.hfov + dh), grid)
+        shifts.append(float(angdiff(alt.yaw, sm.yaw)))
+        margins.append(alt.peak_margin)
+    return replace(sm, lens_shift=max(shifts), lens_margin=min(margins))
 
 
 # --------------------------------------------------------------------------- module
@@ -292,5 +328,14 @@ def run(ctx: Context, calib=None) -> Evidence:
     if sm.peak_margin < MIN_PEAK_MARGIN:
         return Evidence(NAME, True, None, params=params, diagnostics=diag,
                         note=f"ambiguous skyline (yaws > 15 deg apart fit within {sm.peak_margin:.1f} nats); not used")
-    note = "terrain skyline matched" if sm.fit_ok else "weak terrain skyline match"
+    sm = check_lens(sm, u, v, w, h, hz, geom, ctx.grid)
+    diag["fit"] = sm
+    params = sm.params() | {"relief_max_deg": round(relief_max, 2), "geometry_from": diag["geometry"]}
+    if not sm.lens_robust:
+        params["systematic_sd_deg"] = SENSITIVE_SD_DEG
+        note = (f"lens-sensitive skyline match (HFOV +-{LENS_CHECK_HFOV_DEG:g} deg moves the yaw "
+                f"{sm.lens_shift:.1f} deg, margin down to {sm.lens_margin:.1f} nats); "
+                f"down-weighted to +-{SENSITIVE_SD_DEG:g} deg")
+    else:
+        note = "terrain skyline matched" if sm.fit_ok else "weak terrain skyline match"
     return Evidence(NAME, True, sm.ll_yaw, params=params, diagnostics=diag, note=note)

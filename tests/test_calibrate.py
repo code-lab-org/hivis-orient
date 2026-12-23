@@ -125,9 +125,10 @@ def test_near_outliers_do_not_survive_as_inliers():
     assert abs((res.camera.yaw - 200 + 180) % 360 - 180) < 0.5
 
 
-def test_fit_stays_finite_past_the_lens_fold():
-    """Strong barrel distortion puts corner detections past the fold (no ray): the robust
-    fit must still run (regression: least_squares raised on NaN residuals)."""
+def test_fit_stays_finite_for_pixels_without_a_ray():
+    """Detections where the lens model gives no ray (here a focal length so short that the
+    corners lie 90+ deg off-axis) must not break the fit (regression: least_squares raised
+    on NaN residuals)."""
     from hivis_orient.fusion.calibrate import K1_BOUNDS, _fit, _ObsArrays
     W, H = 720, 540
     cam = Camera.from_hfov(200, -5, 0, 95, W, H)
@@ -138,8 +139,9 @@ def test_fit_stays_finite_past_the_lens_fold():
     obs = pd.concat([obs, corners], ignore_index=True)
     A = _ObsArrays(obs)
     sel = np.ones(len(obs), bool)
-    x0 = [200.0, -5.0, 0.0, np.log(cam.f), K1_BOUNDS[0]]
-    assert not np.isfinite(Camera(200, -5, 0, cam.f, W, H, k1=K1_BOUNDS[0]).pixel_rays([[2, 2]])).all()
+    f_short = 0.9 * np.sqrt(-K1_BOUNDS[0]) * np.hypot(W, H) / 2    # corners at r_d > 1/sqrt(-k1)
+    x0 = [200.0, -5.0, 0.0, np.log(f_short), K1_BOUNDS[0]]
+    assert not np.isfinite(Camera(200, -5, 0, f_short, W, H, k1=K1_BOUNDS[0]).pixel_rays([[2, 2]])).all()
     res = _fit(A, sel, x0, W, H, PRIOR, fit_k1=True)
     assert np.isfinite(res.x).all() and np.isfinite(res.fun).all()
 

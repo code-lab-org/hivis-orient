@@ -137,8 +137,8 @@ def skyline_match(img: np.ndarray, diag: dict, native_size: tuple[int, int], fin
     ax.grid(False)
     ax.plot(sky_uv[:, 0], sky_uv[:, 1], color="white", lw=1.2, ls="--", label="image skyline (sky mask)")
     uv, fr = cam.project_azel(haz, np.nan_to_num(hel, nan=-0.05))
-    # only directions near the field of view: with barrel distortion (k1 < 0), points far
-    # outside it fold back into the frame
+    # only directions near the field of view (cheap guard: behind-camera and far off-axis
+    # points are never drawn, whatever the lens model)
     near = np.abs((haz - sm.yaw + 180) % 360 - 180) <= sm.hfov / 2 + 5
     vis = cam.in_view(uv, fr, margin=2) & near
     ax.plot(np.where(vis, uv[:, 0], np.nan), np.where(vis, uv[:, 1], np.nan), color=dem_col, lw=2,

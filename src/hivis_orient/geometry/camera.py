@@ -9,11 +9,17 @@ Conventions
   appear rotated clockwise in the image (descending to the right).
 * Camera frame: x right, y down, z forward. Pixel (u, v) has origin top-left.
 * Focal length ``f`` is in pixels of an image ``width`` x ``height``; the
-  principal point is the image centre. Optional radial term ``k1``
-  (x_d = x_n (1 + k1 r^2)) for wide lenses. For barrel distortion (k1 < 0) the
-  model is monotonic only up to r_n^2 = 1 / (-3 k1), so it cannot produce distorted
-  radii beyond (2/3) / sqrt(-3 k1): directions beyond that project to NaN and pixels
-  beyond it have no ray (NaN).
+  principal point is the image centre.
+* Lens distortion: one-parameter division model (Fitzgibbon 2001),
+  x_n = x_d / (1 + k1 r_d^2) in normalised coordinates, k1 < 0 for barrel. To first
+  order k1 equals the coefficient of the polynomial model x_d = x_n (1 + k1 r_n^2), but
+  the polynomial folds back on itself at r_n^2 = -1/(3 k1), which for the k1 fitted to
+  HIVIS lenses (about -0.2) lies inside the frame. The division model maps every
+  direction less than 90 deg off-axis to a pixel and back (closed form both ways); only
+  pixels at r_d^2 >= -1/k1 (90 deg or more off-axis) have no ray. For k1 > 0
+  (pincushion) the valid region is r_d^2 <= 1/k1.
+* ``hfov`` / ``vfov`` are the true angles subtended by the image width / height through
+  the lens model (equal to the pinhole value when k1 = 0); ``from_hfov`` inverts them.
 """
 from __future__ import annotations
 
@@ -57,29 +63,36 @@ def rotation(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
     return rotations(yaw_deg, pitch_deg, roll_deg)
 
 
-def undistort_radius(rd: np.ndarray, k1: float, max_iter: int = 60) -> np.ndarray:
-    """Undistorted radius r_n with r_n (1 + k1 r_n^2) = rd, on the monotonic branch.
+def undistort_radius(rd, k1: float) -> np.ndarray:
+    """Undistorted normalised radius r_n = r_d / (1 + k1 r_d^2) (division model).
 
-    NaN where k1 < 0 and ``rd`` exceeds the largest radius the model can produce.
-    Newton's method from r_n = rd approaches the root from one side without
-    overshooting (the cubic is concave for k1 < 0 and convex for k1 > 0), so it never
-    jumps past the fold the way the plain fixed-point iteration can.
-    """
+    NaN where the pixel has no ray: k1 < 0 and r_d^2 >= -1/k1 (90 deg or more off-axis),
+    or k1 > 0 and r_d^2 > 1/k1 (past the maximum of the pincushion mapping)."""
     rd = np.asarray(rd, dtype=float)
     if not k1:
         return rd.copy()
-    rn = rd.copy()
-    if k1 < 0:
-        rd_max = (2.0 / 3.0) / np.sqrt(-3.0 * k1)
-        rn = np.where(rd <= rd_max, rn, np.nan)
-    for _ in range(max_iter):
-        g = rn * (1.0 + k1 * rn ** 2) - rd
-        dg = np.maximum(1.0 + 3.0 * k1 * rn ** 2, 1e-12)
-        step = g / dg
-        rn = rn - step
-        if not np.nanmax(np.abs(step), initial=0.0) > 1e-13:
-            break
-    return rn
+    den = 1.0 + k1 * rd ** 2
+    ok = den > 0 if k1 < 0 else k1 * rd ** 2 <= 1.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(ok, rd / den, np.nan)
+
+
+def distort_radius(rn, k1: float) -> np.ndarray:
+    """Distorted normalised radius for undistorted radius r_n (inverse of
+    :func:`undistort_radius`): the root of k1 r_n r_d^2 - r_d + r_n = 0 that tends to r_n
+    as k1 -> 0. NaN for k1 > 0 and r_n > 1 / (2 sqrt(k1)), which the model cannot reach."""
+    rn = np.asarray(rn, dtype=float)
+    if not k1:
+        return rn.copy()
+    disc = 1.0 - 4.0 * k1 * rn ** 2
+    with np.errstate(invalid="ignore"):
+        return np.where(disc >= 0, 2.0 * rn / (1.0 + np.sqrt(np.where(disc >= 0, disc, 0.0))), np.nan)
+
+
+def _half_angle(half_px: float, f: float, k1: float) -> float:
+    """Angle (deg) off-axis of the image point ``half_px`` pixels from the centre."""
+    rn = float(undistort_radius(half_px / f, k1))
+    return 90.0 if not np.isfinite(rn) else float(np.degrees(np.arctan(rn)))
 
 
 def focal_from_hfov(hfov_deg: float, width: float) -> float:
@@ -102,7 +115,10 @@ class Camera:
 
     @classmethod
     def from_hfov(cls, yaw, pitch, roll, hfov_deg, width, height, k1=0.0) -> "Camera":
-        return cls(yaw, pitch, roll, focal_from_hfov(hfov_deg, width), width, height, k1)
+        """Camera whose image width subtends ``hfov_deg`` through the lens model."""
+        rd = float(distort_radius(np.tan(np.radians(hfov_deg) / 2.0), k1))
+        f = (width / 2.0) / rd if np.isfinite(rd) and rd > 0 else focal_from_hfov(hfov_deg, width)
+        return cls(yaw, pitch, roll, f, width, height, k1)
 
     @property
     def cx(self) -> float:
@@ -114,11 +130,11 @@ class Camera:
 
     @property
     def hfov(self) -> float:
-        return hfov_from_focal(self.f, self.width)
+        return 2.0 * _half_angle(self.width / 2.0, self.f, self.k1)
 
     @property
     def vfov(self) -> float:
-        return hfov_from_focal(self.f, self.height)
+        return 2.0 * _half_angle(self.height / 2.0, self.f, self.k1)
 
     @property
     def R(self) -> np.ndarray:
@@ -147,12 +163,9 @@ class Camera:
         zs = np.where(front, z, np.nan)
         xn, yn = pc[:, 0] / zs, pc[:, 1] / zs
         if self.k1:
-            r2 = xn ** 2 + yn ** 2
-            s = 1 + self.k1 * r2
-            if self.k1 < 0:
-                # past the fold the model maps back inwards: no valid image point
-                with np.errstate(invalid="ignore"):
-                    s = np.where(r2 <= -1.0 / (3.0 * self.k1), s, np.nan)
+            rn = np.hypot(xn, yn)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                s = np.where(rn > 0, distort_radius(rn, self.k1) / np.where(rn > 0, rn, 1.0), 1.0)
             xn, yn = xn * s, yn * s
         uv = np.column_stack([self.cx + self.f * xn, self.cy + self.f * yn])
         return uv, front
@@ -167,16 +180,15 @@ class Camera:
                     & (v >= -margin) & (v <= self.height - 1 + margin))
 
     def pixel_rays(self, uv: np.ndarray) -> np.ndarray:
-        """World unit direction for each pixel (N,2) -> (N,3); NaN rows for pixels the
-        distortion model cannot produce (k1 < 0, beyond the fold radius)."""
+        """World unit direction for each pixel (N,2) -> (N,3); NaN rows for pixels with no
+        ray (90 deg or more off-axis for k1 < 0; see :func:`undistort_radius`)."""
         uv = np.atleast_2d(np.asarray(uv, dtype=float))
         xd = (uv[:, 0] - self.cx) / self.f
         yd = (uv[:, 1] - self.cy) / self.f
         xn, yn = xd, yd
         if self.k1:
             rd = np.hypot(xd, yd)
-            s = undistort_radius(rd, self.k1) / np.where(rd > 0, rd, 1.0)
-            s = np.where(rd > 0, s, 1.0)
+            s = np.where(rd > 0, undistort_radius(rd, self.k1) / np.where(rd > 0, rd, 1.0), 1.0)
             xn, yn = xd * s, yd * s
         rc = np.column_stack([xn, yn, np.ones_like(xn)])
         rc /= np.linalg.norm(rc, axis=1, keepdims=True)

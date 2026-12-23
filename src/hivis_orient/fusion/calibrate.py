@@ -4,7 +4,8 @@ Each observation pairs a pixel (u, v) with a known world direction: the sun
 (az, el) or, for glint, its mirror (az, -el). 'unknown' detections may be either; the
 better-fitting interpretation is used. Parameters: yaw, pitch, roll, log f.
 RANSAC (single-observation hypotheses over a focal-length sweep) finds a consistent
-subset; scipy least_squares with a soft-L1 loss and weak Gaussian priors refines it.
+subset; scipy least_squares refines it, with a soft-L1 loss on the observations and weak
+Gaussian priors that stay quadratic (outside the robust loss, so they are never discounted).
 Residuals are angular (unit-vector differences, ~radians) so points behind the camera
 remain well behaved.
 """
@@ -63,7 +64,9 @@ def build_observations(*frames: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-K1_BOUNDS = (-0.35, 0.15)
+# division model; -0.35 (sized for the old polynomial model) stopped four wide pilot lenses.
+# At k1 = -0.6 a 110-deg 4:3 frame still has a ray at every pixel (corner r_d ~1.0 < 1/sqrt(0.6))
+K1_BOUNDS = (-0.6, 0.15)
 K1_PRIOR_SD = 0.08
 MIN_INLIERS_K1 = 20
 
@@ -171,25 +174,39 @@ def _hypothesis_counts(A: _ObsArrays, idx: np.ndarray, f0: float, roll: float, W
     return A.best_per_group(err, tol).sum(axis=1), yaw, pitch
 
 
+ROBUST_SCALE = 2.0      # soft-L1 scale of the observation residuals (units of sigma)
+
+
+def soft_l1(r: np.ndarray, scale: float = ROBUST_SCALE) -> np.ndarray:
+    """Signed residual whose square is the soft-L1 cost: rho(r) = 2 c^2 (sqrt(1 + (r/c)^2) - 1).
+    Equal to r for |r| << c and growing like sqrt(|r|) beyond it."""
+    z = (np.asarray(r, float) / scale) ** 2
+    return np.sign(r) * scale * np.sqrt(2.0 * (np.sqrt(1.0 + z) - 1.0))
+
+
 def _fit(A: _ObsArrays, sel: np.ndarray, x0, W, H, prior: GeometryPrior, fit_k1: bool = False):
     """Robust fit of (yaw, pitch, roll, log f, k1) to observations ``sel`` (bool mask);
-    k1 is held at 0 unless fit_k1."""
+    k1 is held at 0 unless fit_k1. The robust loss applies to the observations only: the
+    prior terms stay Gaussian, so a prior cannot be discounted as an outlier (with the loss
+    on everything, roll could drift ~10 deg from a 3 deg prior at little cost)."""
     uv, d = A.uv[sel], A.d[sel]
     sig = A.sig[sel][:, None]
+    # HFOV prior on the true field of view (through the lens model), in log pinhole-focal
+    # units so it is the same as a log f prior when k1 = 0
     lf0 = np.log(focal_from_hfov(prior.hfov, W))
     lf_sd = abs(np.log(focal_from_hfov(max(prior.hfov - prior.hfov_sd, 5), W)) - lf0)
 
     def resid(x):
         cam = _camera(x, W, H)
         r = (cam.pixel_rays(uv) - d) / sig
-        # pixels past the lens fold (k1 < 0) have no ray: charge the largest possible
-        # unit-vector difference (2) so the solver stays finite and moves away from the fold
+        # pixels with no ray (beyond 90 deg off-axis for the division model) are charged
+        # the largest possible unit-vector difference (2) so the solver stays finite
         r = np.where(np.isfinite(r), r, 2.0 / sig)
         pri = np.array([(x[1] - prior.pitch) / max(prior.pitch_sd, 1e-3),
                         (x[2] - prior.roll) / max(prior.roll_sd, 1e-3),
-                        (x[3] - lf0) / max(lf_sd, 1e-3),
+                        (np.log(focal_from_hfov(min(cam.hfov, 179.0), W)) - lf0) / max(lf_sd, 1e-3),
                         x[4] / (K1_PRIOR_SD if fit_k1 else 1e-4)])
-        return np.concatenate([r.ravel(), pri])
+        return np.concatenate([soft_l1(r.ravel()), pri])
 
     x0 = np.r_[np.asarray(x0, float)[:4], (x0[4] if len(x0) > 4 else 0.0) if fit_k1 else 0.0]
     x0[4] = np.clip(x0[4], *K1_BOUNDS)
@@ -197,7 +214,7 @@ def _fit(A: _ObsArrays, sel: np.ndarray, x0, W, H, prior: GeometryPrior, fit_k1:
     ub = [np.inf, 89.0, 45.0, np.inf, K1_BOUNDS[1]]
     x0[1] = np.clip(x0[1], -88.9, 88.9)
     x0[2] = np.clip(x0[2], -44.9, 44.9)
-    res = least_squares(resid, x0, loss="soft_l1", f_scale=2.0, x_scale=[5, 5, 2, 0.1, 0.05],
+    res = least_squares(resid, x0, loss="linear", x_scale=[5, 5, 2, 0.1, 0.05],
                         bounds=(lb, ub))
     return res
 
@@ -299,9 +316,15 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
         s2 = max(1.0, 2 * res.cost / dof)
         cov = np.linalg.pinv(J.T @ J) * s2
         sd = np.sqrt(np.clip(np.diag(cov), 0, None))
-        f = cam.f
-        dh = np.degrees(2 * (W / 2) / (f ** 2 + (W / 2) ** 2) * f) * sd[3]   # d hfov / d log f
-        sds = {"yaw": float(sd[0]), "pitch": float(sd[1]), "roll": float(sd[2]), "hfov": float(dh)}
+        # true HFOV depends on log f and k1: propagate their joint covariance numerically
+        g = np.zeros(2)
+        for j, h in ((0, 1e-4), (1, 1e-4)):
+            xp, xm = x.copy(), x.copy()
+            xp[3 + j] += h
+            xm[3 + j] -= h
+            g[j] = (_camera(xp, W, H).hfov - _camera(xm, W, H).hfov) / (2 * h)
+        dh = float(np.sqrt(max(g @ cov[3:5, 3:5] @ g, 0.0)))
+        sds = {"yaw": float(sd[0]), "pitch": float(sd[1]), "roll": float(sd[2]), "hfov": dh}
     except Exception:  # noqa: BLE001
         sds = {}
 
