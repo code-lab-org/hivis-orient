@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -12,7 +14,7 @@ from .api.http import Http
 from .api.nims import NimsClient
 from .api.nldi import NldiClient
 from .api.weather import WeatherClient
-from .config import Settings
+from .config import S3_BASE, Settings
 from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, skyline_dem,
                        sun_detect)
 from .evidence.base import Context
@@ -33,6 +35,10 @@ log = logging.getLogger(__name__)
 
 MIN_CLEAR_FRAMES = 40
 MIN_CLEAR_DAYS = 3
+
+# every file analyze_epoch / analyze_camera may write to an epoch directory
+EPOCH_FILES = ("orientation.json", "yaw_evidence.png", "sun_track_overlay.png", "illumination_stats.png",
+               "skyline_match.png", "fov_map.png", "masks.png", "sun_glint_inliers.csv")
 
 
 def _load_frames(paths: list[str], width: int, workers: int = 8):
@@ -72,7 +78,8 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
                    refresh: bool = False, make_plots: bool = True) -> list[dict]:
     settings = (settings or Settings()).ensure()
     http = Http(min_interval={"api.waterdata.usgs.gov": settings.min_interval_api,
-                              "archive-api.open-meteo.com": 0.5, "api.water.usgs.gov": 0.25},
+                              "archive-api.open-meteo.com": 0.5, "api.water.usgs.gov": 0.25,
+                              urlparse(S3_BASE).netloc: settings.min_interval_s3},
                 default_interval=0.0)
     nims = NimsClient(settings, http)
     cam = nims.camera(cam_id)
@@ -148,7 +155,22 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
             write_json(out_root / f"epoch{epoch_no}" / "orientation.json", res)
             results.append(res)
             epoch_no += 1
+    _remove_stale_epochs(out_root, {r["epoch"]["index"] for r in results if not r.get("skipped")})
     return results
+
+
+def _remove_stale_epochs(out_root: Path, current: set[int]) -> None:
+    """Delete the results of epochs an earlier run found and this one did not, which would
+    otherwise stay in summary.csv. Only files this package writes are removed."""
+    for d in sorted(out_root.glob("epoch*")):
+        m = re.fullmatch(r"epoch(\d+)", d.name)
+        if not m or int(m[1]) in current or not d.is_dir():
+            continue
+        log.info("removing results of a previous run: %s", d)
+        for name in EPOCH_FILES:
+            (d / name).unlink(missing_ok=True)
+        if not any(d.iterdir()):
+            d.rmdir()
 
 
 def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.ndarray,
