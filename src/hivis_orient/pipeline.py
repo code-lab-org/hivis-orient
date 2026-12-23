@@ -15,7 +15,7 @@ from .api.weather import WeatherClient
 from .config import Settings
 from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, skyline_dem,
                        sun_detect)
-from .evidence.base import Context, Evidence
+from .evidence.base import Context
 from .fusion.calibrate import build_observations, calibrate
 from .fusion.posterior import fuse
 from .geometry.camera import Camera
@@ -185,16 +185,10 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
     obs = build_observations(e2.observations, e3.observations)
     calib = calibrate(obs, W, H, prior)
     e7 = skyline_dem.run(ctx, calib)   # after calibration: uses its geometry when accepted
-    cal_ev = Evidence("E2E3_sun_glint_calibration", calib.accepted, params=calib.to_dict(),
-                      note="accepted" if calib.accepted else f"not accepted: {calib.reason}")
-    if calib.accepted:
-        from .geometry.circular import vonmises_ll
-        cal_ev.ll_yaw = vonmises_ll(ctx.grid, calib.camera.yaw, max(calib.sd.get("yaw", 1.0), 1.0))
-    evidence = [e1, e4, e5, e7]
-    # fuse() adds the calibration term itself from `calib`
-    est = fuse(ctx.grid, evidence, calib, prior, use_prior=use_prior)
-    est.modules[cal_ev.name] = cal_ev.summary(ctx.grid)
+    est = fuse(ctx.grid, [e1, e4, e5, e7], calib, prior, use_prior=use_prior)
     estd = est.to_dict()
+    # report the likelihoods as fused (systematic errors applied), plus the calibration
+    reported = {e.name: e for e in [e1, e2, e3, e4, e5, e6, e7]} | {e.name: e for e in est.evidence}
 
     if calib.accepted:
         final_cam = Camera(est.yaw, calib.camera.pitch, calib.camera.roll, calib.camera.f, W, H,
@@ -209,9 +203,7 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
                 "analysis_size": [w, h], "version": "0.1.0"},
         "estimate": estd,
         "camera_model": final_cam.to_dict(),
-        "evidence": {
-            e.name: {**e.summary(ctx.grid)} for e in [e1, e2, e3, e4, e5, e6, e7]
-        } | {cal_ev.name: est.modules.get(cal_ev.name, cal_ev.summary(ctx.grid))},
+        "evidence": {name: e.summary(ctx.grid) for name, e in reported.items()},
         "modules_vs_final": est.modules,
         "validation": {
             "stated_azimuth_deg": stated,
@@ -222,9 +214,7 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
 
     if make_plots:
         files = {}
-        curves = {e.name: e.ll_yaw for e in [e1, e4, e5, e7] if e.available and e.ll_yaw is not None}
-        if calib.accepted:
-            curves[cal_ev.name] = cal_ev.ll_yaw
+        curves = {e.name: e.ll_yaw for e in est.evidence if e.available and e.ll_yaw is not None}
         try:
             files["polar"] = plots.polar_yaw(ctx.grid, curves, est.posterior, estd,
                                              f"{cam_id} (epoch {epoch_no})", out_dir / "yaw_evidence.png").name

@@ -200,8 +200,10 @@ def test_module_can_widen_its_systematic_error_in_fusion():
     widths = []
     for extra in ({}, {"systematic_sd_deg": 15.0}):
         e = Evidence("E7_skyline_dem", True, vonmises_ll(GRID, 120.0, 1.0), params=dict(extra))
-        fuse(GRID, [e], None, prior)
-        widths.append(credible_arc(GRID, posterior(e.ll_yaw), 0.68)[2])
+        raw = e.ll_yaw.copy()
+        fused = fuse(GRID, [e], None, prior).evidence[0]
+        widths.append(credible_arc(GRID, posterior(fused.ll_yaw), 0.68)[2])
+        assert np.array_equal(e.ll_yaw, raw)              # the input is left untouched
     assert widths[0] < 5 and widths[1] > 12
 
 
