@@ -75,9 +75,11 @@ The optional `WATERDATA_API_KEY` environment variable takes your own api.data.go
 | NIMS API `https://api.waterdata.usgs.gov/nims/v0/` (`cameras`, `listFiles`) | camera metadata; image filenames per time window (UTC in the filename) |
 | S3 `https://usgs-nims-images.s3.amazonaws.com/{overlay,720,thumbnail}/{camId}/` | images (720p used by default) |
 | NLDI `https://api.water.usgs.gov/nldi/` | NHD flowlines at the gauge, giving the local downstream flow bearing |
+| NHD MapServer `https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/6` | high-resolution flowlines near the camera, used for the flow bearing where NLDI has none (Alaska, many Wisconsin gauges) |
+| NWIS `https://waterservices.usgs.gov/nwis/` (`site`, `iv`) | gauge datum and stage at the frame times, for the camera-height water level |
 | Open-Meteo archive (ERA5) | hourly cloud cover, used to pick clear and overcast days |
 | USGS National Map `USGSImageryOnly` tiles | orthoimagery for the field-of-view map |
-| USGS 3DEP `3DEPElevation/ImageServer/exportImage` | bare-earth DEM around the camera for E7 (≈6 m to 3 km, ≈40 m to 25 km) |
+| USGS 3DEP `3DEPElevation/ImageServer/exportImage` | bare-earth DEM around the camera for E7 (≈6 m to 3 km, ≈40 m to 25 km), and 1 m lidar within 400 m for camera height |
 
 All requests are cached under `data/`, throttled, and sent with a generic User-Agent. DEM grids carry a cache version in their file name (`..._v2.npz`), so grids made by older code are fetched again rather than reused.
 
@@ -94,7 +96,7 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 
 | ID | Module | Constrains | Idea |
 |---|---|---|---|
-| E1 | `metadata_prior` | yaw (prior) | Phrases in `camDesc` (cardinal / up- or downstream / bank) combined with the NHD flow bearing, as von Mises priors |
+| E1 | `metadata_prior` | yaw (prior) | Phrases in `camDesc` (cardinal / up- or downstream / bank) combined with the NHD flow bearing, as von Mises priors. When the description has no up/downstream phrase, the camera name is read too ("… Upstream", "Downstream View"; not "Downstream of …", which is a location). The flow bearing comes from NLDI, else from NHD high-resolution flowlines, preferring the river named in the metadata |
 | E2 | `sun_detect` | yaw, pitch, roll, f | Saturated blobs with bloom in the sky, matched to the solar ephemeris (NREL SPA via pvlib). Bright spots that stay put while the sun moves are discarded |
 | E3 | `glint` | yaw, pitch, roll, f | Specular glitter on water, at the mirrored sun direction (az, −el) |
 | E4 | `illumination_stats` | yaw | Sky saturation peaks when the sun is near the optical axis; visible-shadow fraction (from a per-day lit reference) is highest when back-lit and lowest when the sun is behind the camera |
@@ -111,7 +113,7 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
    - **Lens check:** the match is repeated with the HFOV off by ±5°. On a smooth, low-relief skyline (one broad bluff), the match can slide along the feature to absorb a small error in image scale. In the pilot, Fremont's skyline yaw moved 21° when its calibrated HFOV changed by 4.5°, with a confident-looking peak both times. A match is robust only if its yaw moves 5° or less and its peak margin stays at 6 nats or more. Otherwise E7 is kept as a coarse cue with a 15° systematic error instead of 3°, and it does not count as a fitted skyline.
    - Columns are tempered to one independent column per 5° of skyline. If yaws more than 15° apart fit within 3 nats of each other, the module reports "ambiguous skyline" and is not used. This is common for gentle skylines when HFOV and pitch are unknown.
 5. **Calibration** (`fusion/calibrate.py`):
-   - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals. The soft-L1 loss applies to the detections only; the weak priors from E6 stay Gaussian, so the fit cannot discount them as outliers. A radial distortion term `k1` (one-parameter division model, x_n = x_d / (1 + k1 r_d²)) is added once there are 20 or more inliers. Unlike the polynomial model, it gives every pixel up to 90° off-axis a ray, so strong barrel distortion does not fold back inside the frame. The reported HFOV/VFOV is the true angle between the rays through opposite image edges, not the pinhole value 2·atan(W/2f).
+   - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals. The soft-L1 loss applies to the detections only; the weak priors from E6 stay Gaussian, so the fit cannot discount them as outliers. A roll measured by E6 (GeoCalib or the vertical vanishing point) also bounds the fit to ±3 sd (1° floor): with tens of detections the data outweigh one prior term, and spurious glint (sunlit gravel, scattered glitter) could otherwise be fitted by tilting the camera. `orientation.json` records the bounds and whether roll ended on one. A radial distortion term `k1` (one-parameter division model, x_n = x_d / (1 + k1 r_d²)) is added once there are 20 or more inliers. Unlike the polynomial model, it gives every pixel up to 90° off-axis a ray, so strong barrel distortion does not fold back inside the frame. The reported HFOV/VFOV is the true angle between the rays through opposite image edges, not the pinhole value 2·atan(W/2f).
    - Acceptance needs consistency (enough inliers, several days, a spread of solar azimuths, a small RMS) **and** a permutation null test. Detections are randomly re-paired with other detections' sun positions and the fit is re-run 5 times. The real inlier count must be at least 1.5× and at least 4 more than the best shuffled count. This rejects static highlights, clouds and glitter, which fit equally well after shuffling.
    - Acceptance also needs a **sun track**: at least 4 pairs of consecutive same-day inliers, at most 2 h apart, where the predicted sun moves visibly (≥ 2% of the image width). At least 70% of these pairs must move through the image in the predicted direction (cosine > 0.5). Isolated detections only test positions, and a flexible camera (roll, focal length, k1) can fit those by chance even when it beats the shuffled fits. Cameras that photograph once or twice a day therefore cannot reach class A from the sun alone.
 6. **Fusion** (`fusion/posterior.py`):
@@ -159,6 +161,37 @@ To record a review:
 
 Reviews are written to `reviews/orientation_reviews.csv`. A flag-only row (no azimuth) keeps the pipeline's azimuth. Keyboard: `J`/`K` next and previous, `1`/`2`/`3` flags, `M` map or figure, `Ctrl+Enter` save and next. `#camId/epoch` in the URL opens that epoch. Options are `--port`, `--reviews FILE` and `--no-browser`.
 
+## Camera height and horizon check
+
+Two tools run on finished orientation results. Both read `orientation.json` and the frame manifest from `--source` (default `outputs_all`, then `--fallback`, default `outputs_final`), download a few clear midday frames into `data/cache/height_frames`, and segment sky and water on median images. Where `reviews/orientation_reviews.csv` has a reviewed azimuth or position, it replaces the pipeline's.
+
+```bash
+python -m hivis_orient.height --out outputs_height CAM_ID ...          # or --cams FILE
+python -m hivis_orient.horizon_check --out outputs_horizon CAM_ID ...
+```
+
+### Camera height (`hivis_orient.height`)
+
+Estimates the height of the camera above the ground where it is mounted. This is a prototype: treat its heights as provisional.
+
+- The visible shoreline is matched against 3DEP 1 m lidar within 400 m of the camera (≈6 m beyond, to 3 km). The fit varies height, water level, and small offsets of the camera position and yaw (pitch comes from the orientation result), scoring the match of predicted and segmented water (shoreline F-score × IoU).
+- The water level comes from the NWIS gauge at the frame times where the gauge's datum is published (NGVD29 is converted to NAVD88 with VERTCON). Otherwise it is bounded by the lidar's flattened water surface. Where the gauge reads below the lidar water, the lidar water is lowered to match.
+- Fits are flagged rather than dropped when they are weak: a poor shoreline match, a height at the edge of the search, a gauge level far from the lidar water, or **far shoreline only**, where a 1° pitch error moves the height by more than 30% or 4 m.
+- A full-circle yaw scan of the shoreline match is reported as a diagnostic only. It disagreed with every orientation that was confirmed by eye, so it raises no flag.
+- Heights are given against the ground of the TAT-C HIVIS catalog at the gauge position (`--tatc-table`, default: the sibling `tatc` repository's `hivis.csv`), so that `ground + height` is the camera's elevation. The catalog's vertical datum is respected; Hawaii's local mean sea level is kept as given, and Guam, American Samoa and the Northern Mariana Islands are not converted.
+- `--no-gauge` uses the lidar water surface only. `--no-yaw-check` skips the yaw scan.
+
+Writes `height.json` and `height_fit.png` per epoch, and `height_summary.csv`.
+
+### Horizon check (`hivis_orient.horizon_check`)
+
+Bounds the pitch error of a camera model from the image itself, using the central columns of the image, where the lens model matters least:
+
+- **Skyline**: the lower edge of the sky cannot be below the bare-earth terrain horizon, since trees and buildings only raise it. The horizon is rendered from 3DEP for a camera 30 m above the ground and terrain beyond 200 m, both of which can only lower it. Because NIMS positions can be tens of metres off and cameras often sit in valleys along the river, the horizon is the lowest seen from positions within 40 m (10 m of a reviewed position). A median skyline below it means the pitch is **too steep** by at least the difference.
+- **Water**: water cannot appear above the horizon. A median water top above 0° means the pitch is **too shallow** by at least that much.
+
+Together these bound the correction `c_min ≤ c ≤ c_max` (degrees, added to the pitch). The verdict is consistent, too steep, too shallow, inconsistent (the bounds conflict by more than 2°), or no skyline or water. Writes `horizon.json` and `horizon_check.png` per epoch, and `horizon_summary.csv`.
+
 ## Conventions
 
 - Azimuth is in degrees clockwise from **true** north.
@@ -179,12 +212,16 @@ The tests cover:
 - rejection of random detections spread over many days (the permutation null test)
 - the static-highlight filter, and view-epoch splitting (only on confident view changes)
 - synthetic pole-shadow vanishing points
-- the description parser
+- the description and camera-name parsers, and the NHD flow-direction fallback
+- the roll bound under a measured roll prior
+- camera height: synthetic shorelines, the gauge water level, lidar water carving, and the far-shoreline label; NWIS parsing and datum shifts; the TAT-C export
+- the horizon check on a synthetic plain
 - E7: yaw recovery from a synthetic mountain skyline (with unknown pitch, roll, HFOV and distortion, and with a tree line), ambiguity on a periodic horizon, the lens check (passes a sharp mountain skyline, flags a smooth bluff), the overlay-aware skyline extraction, and DEM ray marching with grid convergence
 
 ## Validation (pilot)
 
-There is no surveyed ground truth. `validate` compares estimates made **without** the metadata prior against two coarse proxies:
+There is no surveyed ground truth. `validate` compares estimates made **without** the metadata prior against these proxies:
+- a reviewed azimuth from `reviews/orientation_reviews.csv` (reviews flagged "unsure" are left out). Reviews are used only for validation, never as a prior
 - a cardinal direction stated in `camDesc`
 - an up/downstream phrase combined with the NHD flow bearing
 

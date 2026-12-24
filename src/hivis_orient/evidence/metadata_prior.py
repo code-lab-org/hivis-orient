@@ -3,6 +3,8 @@
 * Cardinal phrases ("looking north", "(northeast)", "west-facing") -> von Mises, sd 25 deg.
   These are also used as validation proxies (run with the prior disabled).
 * Up/downstream phrases -> local NHD flow bearing (+180 for upstream), sd 35-45 deg.
+  When the description has none, the camera name is read too ("... Lees Ferry Upstream",
+  "Altamont Creek Downstream View"); "Downstream of Thistle Creek" states a location.
 * Bank phrases ("from left bank", "REW ... across") -> perpendicular to flow, toward the
   opposite bank, sd 60 deg.
 * Weak "river in view" term: bearing from the camera to the nearest flowline, sd 75 deg,
@@ -39,9 +41,17 @@ RE_PAREN_CARD = re.compile(rf"\(\s*(?:{_VERB}\s+)?{_FILL}{_CARD}(?:ward|erly)?\s
 RE_CARD_FACING = re.compile(rf"\b{_CARD}(?:ward)?[\s-](?:facing|looking|pointing|view)\b", re.I)
 RE_VERB_ABBR = re.compile(rf"(?i:\b{_VERB}\s+{_FILL})\b(N|NNE|NE|ENE|E|ESE|SE|SSE|S|SSW|SW|WSW|W|WNW|NW|NNW)\b")
 
-RE_VERB_STREAM = re.compile(rf"\b{_VERB}\s+(?:\w+\s+){{0,3}}?(up|down)(?:stream|river)\b", re.I)
-RE_STREAM_TAG = re.compile(r"(?:\b|-\s*)(up|down)(?:stream|river)\s*(?:camera|cam|view|\.|,|$|\))", re.I)
+RE_VERB_STREAM = re.compile(rf"\b{_VERB}\s+(?:\w+\s+){{0,3}}?(up|down)[\s-]?(?:stream|river)\b", re.I)
+# "Looking DS from FM 60", "Looking US at feeder road" (capitals only; not "US Highway 59")
+RE_VERB_STREAM_ABBR = re.compile(rf"(?i:\b{_VERB}\s+(?:\w+\s+){{0,2}}?)\b(U|D)S\b"
+                                 r"(?!\s*(?i:hwy|highway|route|rte|rt)\b|\s*\d)")
+RE_STREAM_TAG = re.compile(r"(?:\b|-\s*)(up|down)(?:stream|river)\s*(?:camera|cam|view|zoom|\.|,|$|\))", re.I)
 RE_STREAM_SIDE = re.compile(r"(up|down)stream\s+(?:side|face)\s+of", re.I)
+# Camera names: a trailing tag, or one followed by view/camera/channel ("... UPSTREAM",
+# "Upstream View 2", "Upstream Channel"), never "Upstream of HWY 112" (a location).
+RE_NAME_STREAM = re.compile(r"\b(up|down)(?:stream|river)\b"
+                            r"(?:\s+(?:view|camera|cam|channel|zoom)\b|\s*\d*\s*$)", re.I)
+RE_NAME_ABBR = re.compile(r"\s(U|D)S$")          # "... Ribbon Falls in Gcnp DS" (not "US HWY 601")
 RE_BANK = re.compile(r"\b(?:from|on|at)\s+(?:the\s+)?(left|right)\s+(?:edge\s+of\s+water|bank)\b|\b(LEW|REW|LB|RB)\b", re.I)
 
 
@@ -84,19 +94,57 @@ def parse_description(desc: str) -> list[Directive]:
     for m in RE_VERB_ABBR.finditer(desc):
         add(m, Directive("cardinal", float(ABBR[m.group(1)]), 25.0, m.group(0)))
 
-    if not RE_STREAM_SIDE.search(desc):
-        for m in RE_VERB_STREAM.finditer(desc):
-            if re.search(r"\bacross\b", m.group(0), re.I):
-                continue   # "looking across the upstream cross section": a cross-channel view
-            add(m, Directive(m.group(1).lower() + "stream", None, 35.0, m.group(0)))
-        if not any(d.kind.endswith("stream") for d in out):
-            for m in RE_STREAM_TAG.finditer(desc):
+    # "upstream side of the bridge" says where the camera is, not where it looks: skip a
+    # match whose up/down word is part of such a phrase (only that one, so "pointed in the
+    # downstream direction ... on the upstream side of the bridge" still counts)
+    sides = [(m.start(), m.end()) for m in RE_STREAM_SIDE.finditer(desc)]
+    in_side = lambda m: any(a <= m.start(1) < b for a, b in sides)  # noqa: E731
+    for m in RE_VERB_STREAM.finditer(desc):
+        if in_side(m):
+            continue
+        sigma = 35.0
+        if re.search(r"\bacross\b", m.group(0), re.I):
+            # "looking across and downstream at the weir": an oblique view, half way;
+            # "looking across the upstream cross section": a cross-channel view
+            if not re.search(r"\bacross\s+(?:and|&)\s+$", desc[m.start():m.start(1)], re.I):
+                continue
+            sigma = 60.0
+        add(m, Directive(m.group(1).lower() + "stream", None, sigma, m.group(0)))
+    for m in RE_VERB_STREAM_ABBR.finditer(desc):
+        add(m, Directive("upstream" if m.group(1) == "U" else "downstream", None, 35.0, m.group(0)))
+    if not any(d.kind.endswith("stream") for d in out):
+        for m in RE_STREAM_TAG.finditer(desc):
+            if not in_side(m):
                 add(m, Directive(m.group(1).lower() + "stream", None, 45.0, m.group(0)))
     if not any(d.kind.endswith("stream") or d.kind == "cardinal" for d in out):
         for m in RE_BANK.finditer(desc):
             side = (m.group(1) or m.group(2) or "").upper()
             left = side.startswith("L")
             add(m, Directive("bank_left" if left else "bank_right", None, 60.0, m.group(0)))
+    return out
+
+
+def parse_name(name: str) -> list[Directive]:
+    """Up/downstream directives in a camera name (see RE_NAME_STREAM)."""
+    name = name or ""
+    # "View Downstream", "Turn Upstream"; not "Anchor Point Downstream of Bridge 910"
+    out = [Directive(m.group(1).lower() + "stream", None, 35.0, f"name: {m.group(0)}")
+           for m in RE_VERB_STREAM.finditer(name) if not re.match(r"\s+of\b", name[m.end():], re.I)]
+    if not out:
+        out = [Directive(m.group(1).lower() + "stream", None, 45.0, f"name: {m.group(0)}")
+               for m in RE_NAME_STREAM.finditer(name)]
+    if not out and (m := RE_NAME_ABBR.search(name.strip())):
+        out = [Directive("upstream" if m.group(1) == "U" else "downstream", None, 45.0,
+                         f"name: {m.group(0).strip()}")]
+    return out[:1] if len({d.kind for d in out}) == 1 else []
+
+
+def directives_for(cam) -> list[Directive]:
+    """Directives from the description, plus the camera name's up/downstream tag when the
+    description has none."""
+    out = parse_description(cam.get("camDesc") or "")
+    if not any(d.kind.endswith("stream") for d in out):
+        out += parse_name(cam.get("camName") or "")
     return out
 
 
@@ -109,7 +157,7 @@ def stated_azimuth(desc: str) -> float | None:
 def run(ctx: Context, use_cardinal: bool = True) -> Evidence:
     grid = ctx.grid
     desc = ctx.cam.get("camDesc") or ""
-    directives = parse_description(desc)
+    directives = directives_for(ctx.cam)
     ll = np.zeros_like(grid)
     used = []
     flow = ctx.flow
@@ -135,6 +183,7 @@ def run(ctx: Context, use_cardinal: bool = True) -> Evidence:
     if flow is not None:
         params["flow_downstream_bearing_deg"] = flow.downstream_bearing_deg
         params["distance_to_river_m"] = flow.distance_to_river_m
+        params["flow_method"] = flow.method
     return Evidence("E1_metadata_prior", available=bool(used), ll_yaw=ll if used else None,
                     params=params, is_prior=True,
                     note="; ".join(u["kind"] for u in used) or "no usable directional metadata")

@@ -185,3 +185,22 @@ def test_isolated_detections_without_a_sun_track_are_rejected():
     # every other gate passes: the track check alone rejects it
     assert res.rms_deg < 1.0 and res.n_inliers >= max(1.5 * res.null_max_inliers, res.null_max_inliers + 4)
     assert abs((res.camera.yaw - 200 + 180) % 360 - 180) < 1.0   # the geometry itself is fine
+
+
+def test_measured_roll_bounds_the_fit():
+    from hivis_orient.fusion.calibrate import roll_bounds
+    assert roll_bounds(PRIOR) == (-45.0, 45.0)                       # default prior: no bound
+    measured = GeometryPrior(-10, 15, 0.0, 1.0, 75, 20, "geocalib")
+    lo, hi = roll_bounds(measured)
+    assert lo == pytest.approx(-3 * np.hypot(1, 1)) and hi == pytest.approx(3 * np.hypot(1, 1))
+    # a level camera is still recovered under the bound
+    truth = Camera.from_hfov(170, -25, 0.5, 85, 720, 540)
+    res = calibrate(build_observations(synth(truth, glint=True, noise_px=3.0)), 720, 540, measured)
+    assert res.accepted, res.reason
+    assert not res.roll_at_bound and res.to_dict()["roll_bounds_deg"] == [lo, hi]
+    # data that need a 15 deg roll cannot get it when GeoCalib measured a level camera
+    tilted = Camera.from_hfov(170, -25, 15.0, 85, 720, 540)
+    res = calibrate(build_observations(synth(tilted, glint=True, noise_px=3.0)), 720, 540, measured)
+    # (glints near the image centre let pitch and yaw absorb most of it)
+    assert lo - 1e-6 <= res.camera.roll <= hi + 1e-6
+    assert not res.accepted or abs((res.camera.yaw - 170 + 180) % 360 - 180) < 5.0

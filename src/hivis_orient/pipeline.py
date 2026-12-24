@@ -12,7 +12,7 @@ import pandas as pd
 
 from .api.http import Http
 from .api.nims import NimsClient
-from .api.nldi import NldiClient
+from .api.nldi import flow_info
 from .api.weather import WeatherClient
 from .config import S3_BASE, Settings
 from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, skyline_dem,
@@ -100,12 +100,7 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
     man = man[man["available"]].reset_index(drop=True)
     msum = summarize_manifest(man)
 
-    flow = None
-    if cam.get("nwisId"):
-        try:
-            flow = NldiClient(settings, http).flow_info(str(cam["nwisId"]), float(cam["lat"]), float(cam["lng"]))
-        except Exception as e:  # noqa: BLE001
-            log.warning("%s: NLDI lookup failed: %s", cam_id, e)
+    flow = flow_info(cam, settings, http, log)     # NLDI, else NHD high-resolution flowlines
 
     # ---- load frames (analysis resolution), group by native size ---------------
     log.info("%s: loading %d frames", cam_id, len(man))

@@ -138,3 +138,11 @@ def upsert(review: dict, path: str | Path | None = None, delete: bool = False) -
         tmp.replace(p)
         load.cache_clear()
     return kept
+
+
+def azimuth(review: dict | None) -> float | None:
+    """The reviewed azimuth to use, if any: none when the reviewer flagged it ``unsure``
+    (the reviewed position, if given, is still used)."""
+    if not review or review.get("azimuth_deg") is None:
+        return None
+    return None if (review.get("flag") or "").strip().lower() == "unsure" else review["azimuth_deg"]
