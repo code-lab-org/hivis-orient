@@ -167,6 +167,32 @@ An accepted sun/glint calibration fixes the yaw to about 1°, so those epochs ar
 
 Calibrated cameras see the sun, so they look higher and wider than average. The context bins are there to keep the fitted values from depending on that, but reviewed non-calibrated cameras remain the check that matters.
 
+### Results (December 2026)
+
+The shipped table was fitted on `outputs_cw`. That run covered 478 cameras: every camera with an accepted calibration in `outputs_all`, the reviewed cameras, 100 randomly chosen cameras whose calibration failed the sun-track test, and 60 others. It gave 327 calibration-truth epochs on 299 cameras, plus 18 reviewed epochs without a calibration. The GeoCalib regressions come from `outputs_all`. Error is the absolute yaw error. A flip is an error over 135°.
+
+| truth | rules | within 20° | within 45° | flips | median error |
+|---|---|---|---|---|---|
+| calibration (n = 327, 5-fold by camera) | new | 55% | 66% | 17% | 13.7° |
+| | earlier | 29% | 39% | 40% | 98.2° |
+| calibration, metadata prior off | new | 50% | 62% | 21% | 20.0° |
+| | earlier | 24% | 32% | 47% | 124.4° |
+| review (n = 18, not used in fitting) | new | 67% | 83% | 6% | 15.9° |
+| | earlier | 22% | 33% | 44% | 115.1° |
+
+Class B is now rarer and much more reliable. With calibrations hidden, the new rules give B to 30 epochs: 87% are within 20° and 3% are flips. The earlier rules gave B to 117 epochs: 27% within 20° and 50% flips. `p_opposite_direction` is roughly calibrated: epochs with p ≤ 0.1 flip 5% of the time, 0.1–0.3 flip 17%, and 0.3–0.5 flip 44%.
+
+The earlier rules here already use the corrected GeoCalib geometry, so the comparison measures only the change in fusion.
+
+The fitted table:
+
+- **E4:** the positive-sign shadow term is unused in every bin, the negative-sign term is kept, and glare is unused when the sky is 2–15% of the frame.
+- **E5:** sharpened (tau 2, sd 3°).
+- **E1 directives:** small outlier fractions (2–5%) on top of their own widths.
+- **E7:** keeps its defaults. On calibration-truth epochs its curve was computed with the calibrated geometry, so it is left out of the fit.
+
+Targeted re-sampling ran on 97 epochs whose fit failed only the track or consistency test. 46 of them had no clear day with the sun or glint predicted in view. The other 51 gained a median of 24 frames, and 4 then passed. The count of calibrated cameras was unchanged at 299: 4 cameras gained a calibration (3 of them through re-sampling) and 4 lost one. Each of the 4 losses sits at the null-test threshold (`n_inliers ≥ max(1.5·null, null + 4)`), where the slightly different geometry prior moves the null maximum by one inlier.
+
 ## Reviewing results
 
 ```bash
