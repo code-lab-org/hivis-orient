@@ -39,12 +39,16 @@ class CalibResult:
     null_max_inliers: int | None = None
     track_pairs: int = 0                  # consecutive same-day inlier pairs with visible sun motion
     track_coherence: float = float("nan") # share of those whose image motion follows the prediction
+    roll_bounds: tuple[float, float] | None = None   # allowed roll range (measured roll only)
+    roll_at_bound: bool = False
 
     def to_dict(self) -> dict:
         d = {"accepted": self.accepted, "n_obs": self.n_obs, "n_inliers": self.n_inliers,
              "null_max_inliers": self.null_max_inliers, "track_pairs": self.track_pairs,
              "track_coherence": self.track_coherence,
-             "rms_deg": self.rms_deg, "reason": self.reason, "sd": self.sd}
+             "rms_deg": self.rms_deg, "reason": self.reason, "sd": self.sd,
+             "roll_bounds_deg": None if self.roll_bounds is None else list(self.roll_bounds),
+             "roll_at_bound": self.roll_at_bound}
         if self.camera is not None:
             d["camera"] = self.camera.to_dict()
         return d
@@ -83,6 +87,22 @@ MIN_INLIERS_K1 = 20
 
 
 HFOV_HYPOTHESES = (45.0, 60.0, 75.0, 90.0, 110.0)
+
+# Roll bound. A measured roll (GeoCalib, vertical vanishing point) is a hard bound of
+# +-ROLL_BOUND_SIGMA sd (floored for lens/model error) as well as a Gaussian prior: with tens
+# of detections the data outweigh one prior term, and a spurious fit (sunlit gravel, scattered
+# glitter) could buy its inliers by tilting the camera 5 sd away from a level horizon.
+ROLL_BOUND_SIGMA = 3.0
+ROLL_BOUND_FLOOR_DEG = 1.0
+MEASURED_ROLL = ("geocalib", "vertical_vp")
+
+
+def roll_bounds(prior: GeometryPrior) -> tuple[float, float]:
+    """Allowed roll range for a fit under ``prior`` (the full +-45 deg unless measured)."""
+    if prior.source not in MEASURED_ROLL:
+        return -45.0, 45.0
+    half = ROLL_BOUND_SIGMA * float(np.hypot(prior.roll_sd, ROLL_BOUND_FLOOR_DEG))
+    return max(-45.0, prior.roll - half), min(45.0, prior.roll + half)
 
 # Sun-track check. A real sun or glint track moves through the image the way the sun moves;
 # isolated detections (one per day, or glitter far apart in time) only test positions, which a
@@ -225,10 +245,11 @@ def _fit(A: _ObsArrays, sel: np.ndarray, x0, W, H, prior: GeometryPrior, fit_k1:
 
     x0 = np.r_[np.asarray(x0, float)[:4], (x0[4] if len(x0) > 4 else 0.0) if fit_k1 else 0.0]
     x0[4] = np.clip(x0[4], *K1_BOUNDS)
-    lb = [-np.inf, -89.0, -45.0, -np.inf, K1_BOUNDS[0]]
-    ub = [np.inf, 89.0, 45.0, np.inf, K1_BOUNDS[1]]
+    r_lo, r_hi = roll_bounds(prior)
+    lb = [-np.inf, -89.0, r_lo, -np.inf, K1_BOUNDS[0]]
+    ub = [np.inf, 89.0, r_hi, np.inf, K1_BOUNDS[1]]
     x0[1] = np.clip(x0[1], -88.9, 88.9)
-    x0[2] = np.clip(x0[2], -44.9, 44.9)
+    x0[2] = np.clip(x0[2], r_lo + 1e-3, r_hi - 1e-3)
     res = least_squares(resid, x0, loss="linear", x_scale=[5, 5, 2, 0.1, 0.05],
                         bounds=(lb, ub))
     return res
@@ -396,5 +417,12 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
         f"inliers={n_in} days={n_days} span_h={span_h:.1f} az_span={az_span:.1f} rms={rms:.2f} "
         f"(max {rms_max:.2f}) null_max_inliers={null_max} track_pairs={pairs} "
         f"track_coherence={coh:.2f}" + ("" if tracked else " (no coherent sun track)"))
+    rb = roll_bounds(prior)
+    at_bound = prior.source in MEASURED_ROLL and min(abs(x[2] - rb[0]), abs(x[2] - rb[1])) < 0.05
+    if at_bound:
+        reason = (reason + "; " if reason else "") + (
+            f"roll {x[2]:.1f} at its bound [{rb[0]:.1f}, {rb[1]:.1f}] from {prior.source}")
     return CalibResult(ok, cam, _standard_deviations(x, res, W, H), n_groups, n_in, rms, ib, reason,
-                       null_max_inliers=null_max, track_pairs=pairs, track_coherence=coh)
+                       null_max_inliers=null_max, track_pairs=pairs, track_coherence=coh,
+                       roll_bounds=rb if prior.source in MEASURED_ROLL else None,
+                       roll_at_bound=bool(at_bound))
