@@ -198,8 +198,8 @@ def test_yaw_scan_flags_a_wrong_orientation():
     assert not ok["prefers_other"]
 
 
-def test_far_shoreline_label(monkeypatch):
-    """Pitch sensitivity is reported; above FAR_SHORE_REL the height is not given as fitted."""
+def test_near_channel_constrains_the_height(monkeypatch):
+    """The pitch sensitivity and floor are reported, and the yaw stays within its limit."""
     monkeypatch.setattr(wh, "N_CANDIDATES", 1)
     monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 6))
     monkeypatch.setattr(wh, "FINE_WIDTH", 120)
@@ -211,9 +211,8 @@ def test_far_shoreline_label(monkeypatch):
     assert np.isfinite(fit.pitch_sensitivity) and fit.pitch_sensitivity >= 0
     assert "+0.50" in fit.pitch_check            # the pitch floor
     assert not fit.note.startswith("far shoreline")   # a near channel constrains the height
-    monkeypatch.setattr(wh, "FAR_SHORE_M_PER_DEG", -1.0)    # the absolute test alone
-    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
-    assert fit.note == "far shoreline only; height not constrained"
+    assert abs(fit.dyaw) <= 1.0 + 1e-6
+    assert (fit.note, fit.flags) == wh._labels(fit, 10.0, 0.5, [])
 
 
 def test_refinement_stays_within_the_yaw_limit():
@@ -227,22 +226,51 @@ def test_refinement_stays_within_the_yaw_limit():
     assert obj((0.0, -49.0, 0.0), [0.0], [8.0])[0] == -1.0
     for yaw0 in (0.0, 5.0, -5.0):                # also from a start on the limit
         r = wh._nelder_mead(obj, (0.0, 0.0, yaw0), (4.0, 4.0, 1.25), [0.0], [8.0])
-        assert 4.0 < r["pose"][2] <= 5.0 + 1e-6
+        assert 4.0 < r.pose[2] <= 5.0 + 1e-6
 
 
-@pytest.mark.parametrize("limit, value, note, flag", [
-    ("WEAK_SHORE", 1.01, "weak shoreline match; height not reliable", "weak shoreline match"),   # even a perfect one
-    ("MIN_ABOVE_GROUND", 50.0, "too close to the ground; height not reliable", "camera only")])
-def test_implausible_fits_are_not_given_as_fitted(monkeypatch, limit, value, note, flag):
-    monkeypatch.setattr(wh, "N_CANDIDATES", 1)
-    monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 4))
-    monkeypatch.setattr(wh, "FINE_WIDTH", 100)
-    monkeypatch.setattr(wh, "NM_MAXFEV", 12)
-    monkeypatch.setattr(wh, limit, value)
-    terr = _terrain()
-    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
-    water, valid = _observed(cam, terr, 8.0)
-    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
-    assert fit.note == note
-    assert any(f.startswith(flag) for f in fit.flags)
-    assert abs(fit.dyaw) <= 1.0 + 1e-6
+GOOD = dict(H=8.0, dx=2.0, dy=-3.0, dyaw=0.1, z_w=0.0, z_w_ref=0.0, iou=0.95, shore_f=0.9, score=0.85, A=5.0,
+            ground_relief=0.3, pitch_sensitivity=0.5, profile_H=np.array([2.0, 5.0, 8.0, 12.0, 30.0]),
+            profile_iou=np.array([0.2, 0.6, 0.85, 0.5, 0.1]))
+
+
+@pytest.mark.parametrize("change, note, flag", [
+    ({}, "fitted", None),
+    ({"iou": 0.5}, "poor match; height not reliable", "poor match (IoU 0.50)"),
+    ({"dy": -40.0}, "unreliable (camera offset at the edge of the search)", "camera offset at the edge"),
+    ({"pitch_sensitivity": 3.0}, "far shoreline only; height not constrained", "far shoreline only"),    # relative
+    ({"pitch_sensitivity": 5.0, "H": 25.0}, "far shoreline only; height not constrained", "far shoreline only"),
+    ({"shore_f": 0.6}, "weak shoreline match; height not reliable", "weak shoreline match"),
+    ({"A": 0.6}, "too close to the ground; height not reliable", "camera only 0.6 m above"),
+    ({"A": -2.0}, "too close to the ground; height not reliable", "camera 2.0 m below"),
+    ({"profile_iou": np.full(5, 0.85)}, "not constrained", "height not constrained by this view: heights 2-30 m"),
+    ({"profile_iou": np.array([0.85, 0.85, 0.85, 0.5, 0.1])}, "upper bound only", "only an upper bound"),
+    ({"profile_iou": np.array([0.2, 0.6, 0.85, 0.85, 0.85])}, "lower bound only", "only a lower bound"),
+    ({"profile_iou": np.array([0.7, 0.6, 0.85, 0.5, 0.1])}, "fitted (irregular profile)", "irregular height profile"),
+    # flags that leave the height usable
+    ({"dyaw": 3.9}, "fitted", "yaw correction at the edge"),
+    ({"H": 39.5}, "fitted", "height at the top of the search range"),
+    ({"over_water": True}, "fitted", "the fitted position is over water"),
+    ({"ground_relief": 2.5}, "fitted", "steep ground at the camera"),
+    ({"z_w_gauge": -0.8}, "fitted", "gauge water level -0.80 m"),
+    ({"z_w_gauge": 0.3}, "fitted", None),
+    ({"A": np.nan}, "fitted", None)])             # no DEM ground at the camera
+def test_labels(change, note, flag):
+    """Each problem gives its note and one flag."""
+    got, flags = wh._labels(wh.HeightFit(True, "", **(GOOD | change)), 40.0, 2.0, [])
+    assert got == note
+    assert flags == [] if flag is None else len(flags) == 1 and flags[0].startswith(flag)
+
+
+def test_labels_with_several_problems():
+    """The most serious problem names the fit, every one is flagged, and rivals are listed."""
+    rival = wh.Solution(0.84, np.array([10.0, -4.0, 0.0]), 0.25, 20.0)
+    note, flags = wh._labels(wh.HeightFit(True, "", **(GOOD | {"A": 0.6, "shore_f": 0.6})), 40.0, 2.0, [rival])
+    assert note == "weak shoreline match; height not reliable"
+    assert [f.split(" ")[0] for f in flags] == ["another", "camera", "weak"]
+    assert "H 20.0 m at offset (10, -4) m, water +0.25 m (score 0.840)" in flags[0]
+
+
+def test_span_ignores_missing_values():
+    assert wh._span([3.0, np.nan, -1.0]) == (-1.0, 3.0)
+    assert np.isnan(wh._span([np.nan])).all() and np.isnan(wh._span([])).all()
