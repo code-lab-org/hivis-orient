@@ -14,8 +14,8 @@ within 400 m of the camera, ~6 m to 3 km) and fits the height
 at the frame times where the gauge's datum is published (:mod:`hivis_orient.api.nwis`),
 else by the lidar's flattened water surface. Reviewed orientations
 (``reviews/orientation_reviews.csv``, :mod:`hivis_orient.reviews`) replace the pipeline's
-azimuth (and position). A full-circle yaw scan of the shoreline match is reported as a
-diagnostic. Writes ``height.json`` and ``height_fit.png``
+azimuth (and position). ``--yaw-check`` adds a full-circle yaw scan of the shoreline match
+as a diagnostic. Writes ``height.json`` and ``height_fit.png``
 per epoch and ``height_summary.csv``.
 """
 from __future__ import annotations
@@ -31,14 +31,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .config import Settings
+from .config import DEM_NEAR_SIZE, Settings
 from .datum import (AS_PUBLISHED, EGM2008, KEPT_AS_GIVEN, datum_zero_above_egm2008, local_datum,
                     table_vertical_datum)
+from .parallel import shared_workers
 
 log = logging.getLogger(__name__)
 
 FINE_RADIUS_M, FINE_SIZE = 400.0, 800        # 1 m
-NEAR_RADIUS_M, NEAR_SIZE = 3000.0, 1000      # 6 m (shared with the skyline module's cache)
+NEAR_RADIUS_M = 3000.0                       # at DEM_NEAR_SIZE: 6 m
 N_GROUPS, PER_GROUP = 3, 8
 # the TAT-C HIVIS catalog (sibling repository), whose ground elevations heights are given against
 TATC_TABLE = Path(__file__).resolve().parents[3] / "tatc" / "src" / "tatc" / "resources" / "systems" / "tables" / "hivis.csv"
@@ -147,7 +148,7 @@ def _terrain(lat: float, lon: float, settings: Settings):
     from .evidence.water_height import Terrain
     http = Http(default_interval=0.5)
     fine = fetch_dem(lat, lon, FINE_RADIUS_M, FINE_SIZE, settings.dem_dir, http)
-    near = fetch_dem(lat, lon, NEAR_RADIUS_M, NEAR_SIZE, settings.dem_dir, http)
+    near = fetch_dem(lat, lon, NEAR_RADIUS_M, DEM_NEAR_SIZE, settings.dem_dir, http)
     x, y = to_utm(lat, lon, fine.epsg)
     return Terrain([fine, near], [FINE_RADIUS_M - 10, NEAR_RADIUS_M - 10], x, y,
                    grid_bearing_of_north(lat, lon, fine.epsg))
@@ -201,7 +202,7 @@ def _dem_blockiness(dem) -> float:
 
 def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None, out: Path,
             catalog: dict | None = None, table_datum: str = AS_PUBLISHED, use_gauge: bool = True,
-            yaw_check: bool = True) -> list[dict]:
+            yaw_check: bool = False) -> list[dict]:
     from .evidence.water_height import fit_height
     from .geometry.camera import Camera
     from .ingest.cache import read_rgb, to_gray
@@ -242,13 +243,14 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
             sky, water, seg = segment_sky_water(meds)
             grays = [to_gray(im) for im in (read_rgb(p) for p in frames["path"]) if im is not None
                      and im.shape[:2] == (cam.height, cam.width)]
-            ov = overlay_mask(np.stack(grays)) if len(grays) >= 3 else np.zeros_like(water)
+            ov = overlay_mask(np.stack(grays), settings.cpu_workers) if len(grays) >= 3 else np.zeros_like(water)
             terr = _terrain(lat, lon, settings)
             gauge = _gauge_level(o["camera"], frames, settings) if use_gauge else {"used": False,
                                                                                    "reason": "not requested"}
             fit = fit_height(cam, water, ~ov, terr, yaw_sd=yaw_sd,
                              pitch_sd=max(0.2, float(est.get("elevation_sd_deg") or 1.0)),
-                             water_level=gauge.get("level_tol"), yaw_check=yaw_check)
+                             water_level=gauge.get("level_tol"), yaw_check=yaw_check,
+                             workers=settings.cpu_workers)
             if review:
                 fit.flags.append(f"review ({review.get('source')}): "
                                  + (f"azimuth {reviewed_azimuth(review):g} +- {review['azimuth_tol_deg']:g} deg"
@@ -414,8 +416,8 @@ def main(argv=None) -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--tatc-table", default=str(TATC_TABLE),
                     help="TAT-C HIVIS table whose ground elevations the heights are given against")
-    ap.add_argument("--no-yaw-check", action="store_true",
-                    help="skip the full-circle yaw scan of the shoreline match")
+    ap.add_argument("--yaw-check", action=argparse.BooleanOptionalAction, default=False,
+                    help="also scan the shoreline match over all yaws (a diagnostic; slower, same heights)")
     ap.add_argument("--no-gauge", action="store_true",
                     help="bound the water level by the lidar water surface only, not the NWIS gauge")
     a = ap.parse_args(argv)
@@ -424,7 +426,7 @@ def main(argv=None) -> None:
         cams += [c.strip() for c in Path(a.cams).read_text().splitlines() if c.strip()]
     if not cams:
         cams = sorted(d.name for d in Path(a.fallback).iterdir() if d.is_dir())
-    settings = replace(Settings(), progress=False).ensure()
+    settings = replace(Settings(), progress=False, cpu_workers=shared_workers(a.workers)).ensure()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     catalog = catalog_ground(Path(a.tatc_table) if a.tatc_table else None)
@@ -433,7 +435,7 @@ def main(argv=None) -> None:
     if not catalog:
         print(f"TAT-C table not found ({a.tatc_table}); heights use the 1 m DEM at the NIMS positions")
     jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out, catalog, table_datum,
-             not a.no_gauge, not a.no_yaw_check) for c in cams]
+             not a.no_gauge, a.yaw_check) for c in cams]
     with ProcessPoolExecutor(max_workers=a.workers, initializer=_init, initargs=(4,)) as ex:
         futs = {ex.submit(_run, j): j[0] for j in jobs}
         for k, f in enumerate(as_completed(futs), 1):

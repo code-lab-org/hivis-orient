@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from . import __version__
 from .api.http import Http
 from .api.nims import NimsClient
 from .api.nldi import flow_info
@@ -248,7 +249,7 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
         "camera": {k: cam.get(k) for k in ("camId", "nwisId", "camName", "camDesc", "lat", "lng", "tz", "stateAbrv")}
         | {k: cam[k] for k in ("position_source", "nims_lat", "nims_lng") if k in cam},
         "run": {"use_metadata_prior": use_prior, "segmentation": seg_src,
-                "analysis_size": [w, h], "version": "0.1.0",
+                "analysis_size": [w, h], "version": __version__,
                 "reliability": ctx.reliability.source},
         "context": context,
         "estimate": estd,

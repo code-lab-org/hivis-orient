@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hivis-orient"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Recover view orientation (azimuth, elevation, roll, field of view) of USGS HIVIS cameras from metadata and historical imagery."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +29,9 @@ dev = ["pytest"]
 
 [project.scripts]
 hivis-orient = "hivis_orient.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "hivis_orient.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

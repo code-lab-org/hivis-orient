@@ -10,6 +10,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import __version__
 from .parallel import default_workers
 
 NIMS_BASE = "https://api.waterdata.usgs.gov/nims/v0/"
@@ -24,7 +25,11 @@ USGS_IMAGERY_TILES = (
 )
 
 # A generic client name; no personal details are sent to external services.
-USER_AGENT = "hivis-orient/0.1 (research pipeline; python-requests)"
+USER_AGENT = f"hivis-orient/{__version__} (research pipeline; python-requests)"
+
+# Pixels across the near and far terrain models. The orientation, height and horizon tools request
+# the same sizes, so that they share the cached files.
+DEM_NEAR_SIZE, DEM_FAR_SIZE = 1000, 1250
 
 
 def _env_path(name: str, default: str) -> Path:

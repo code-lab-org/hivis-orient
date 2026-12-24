@@ -17,6 +17,13 @@ def default_workers() -> int:
     return min(8, os.cpu_count() or 1)
 
 
+def shared_workers(processes: int) -> int:
+    """Threads for each of ``processes`` running at once: half the logical CPUs between them (about
+    one thread per physical core), at most :func:`default_workers`. The numpy work is limited by
+    memory, so more threads than cores make simultaneous processes slower, not faster."""
+    return max(1, min(default_workers(), (os.cpu_count() or 1) // (2 * max(1, processes))))
+
+
 def pmap(fn: Callable, items: Iterable, workers: int | None = None) -> list:
     """``[fn(x) for x in items]`` on a thread pool, in order. JPEG decoding, OpenCV and the numpy
     kernels release the GIL.

@@ -238,9 +238,10 @@ Estimates the height of the camera above the ground where it is mounted. This is
 - The visible shoreline is matched against 3DEP 1 m lidar within 400 m of the camera (≈6 m beyond, to 3 km). The fit varies height, water level, and small offsets of the camera position and yaw (pitch comes from the orientation result; the yaw stays within two standard deviations of it), scoring the match of predicted and segmented water (shoreline F-score × IoU).
 - The water level comes from the NWIS gauge at the frame times where the gauge's datum is published (NGVD29 is converted to NAVD88 with VERTCON). Otherwise it is bounded by the lidar's flattened water surface. Where the gauge reads below the lidar water, the lidar water is lowered to match.
 - Fits are flagged rather than dropped when they are weak: a poor shoreline match, a height at the edge of the search, a gauge level far from the lidar water, or **far shoreline only**, where a 1° pitch error moves the height by more than 30% or 4 m. Only heights noted as **fitted** are given for the TAT-C catalog. A weak shoreline match (shoreline F × IoU below 0.6 over the whole image) is not one of them: small changes of the inputs then move the height by more than its interval. Neither is a camera fitted less than 1 m above the ground under it.
-- A full-circle yaw scan of the shoreline match is reported as a diagnostic only. It disagreed with every orientation that was confirmed by eye, so it raises no flag.
+- `--yaw-check` adds a full-circle yaw scan of the shoreline match. It is a diagnostic only and off by default: it disagreed with every orientation that was confirmed by eye, so it raises no flag, and it adds 10–17 s per fit.
 - Heights are given against the ground of the TAT-C HIVIS catalog at the gauge position (`--tatc-table`, default: the sibling `tatc` repository's `hivis.csv`), so that `ground + height` is the camera's elevation. The catalog's vertical datum is respected; Hawaii's local mean sea level is kept as given, and Guam, American Samoa and the Northern Mariana Islands are not converted.
-- `--no-gauge` uses the lidar water surface only. `--no-yaw-check` skips the yaw scan.
+- `--no-gauge` uses the lidar water surface only.
+- `--workers` cameras (default 4) run at once. They share about one thread per physical CPU core, so more workers do not overload the machine.
 
 Writes `height.json` and `height_fit.png` per epoch, and `height_summary.csv`. Rerunning some cameras into the same `--out` replaces their rows in the summary and keeps the others; the horizon check does the same.
 

@@ -216,12 +216,6 @@ def legacy_epoch(e: EpochData, use_prior: bool = True) -> tuple[float, str, floa
 
 
 # ------------------------------------------------------------------ fitting
-def _score_curve(lls: list[np.ndarray], grid: np.ndarray, truths: np.ndarray, p: CurveParams) -> float:
-    """Mean log calibrated likelihood of the true yaw (nats above a flat curve)."""
-    idx = [int(np.argmin(angdiff(grid, t))) for t in truths]
-    return float(np.mean([p.apply(ll, grid)[i] for ll, i in zip(lls, idx)]))
-
-
 def fit_curve(lls: list[np.ndarray], grid: np.ndarray, truths: np.ndarray) -> CurveParams:
     """Grid search of (tau, sd, eps) by mean log-likelihood of the true yaws."""
     idx = np.array([int(np.argmin(angdiff(grid, t))) for t in truths])
