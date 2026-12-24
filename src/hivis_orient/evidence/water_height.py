@@ -79,6 +79,7 @@ ZW_RANGE = (-1.0, 1.5)             # water level allowed relative to the DEM's w
 RELIEF_RADIUS_M = 3.0              # ground relief around the camera: sensitivity to its position
 OVER_WATER_TOL = 0.3               # ground this close to the DEM water level counts as water
 UNDERGROUND_TOL = 0.5              # camera may not be further below the DEM ground at its position
+MIN_ABOVE_GROUND = 1.0             # m: a camera fitted closer than this to the ground under it is implausible
 MIN_WATER_FRAC = 0.05              # of the valid pixels below the horizon
 MIN_IOU = 0.75
 # lidar water: 3DEP replaces water by a flat (hydro-flattened) surface at the level of the
@@ -570,7 +571,8 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     height by more than FAR_SHORE_REL of it or by more than FAR_SHORE_M_PER_DEG, the
     shorelines in view are too far away to constrain the height, and the note says so. It also
     says so where the shoreline match is weak (below WEAK_SHORE): many poses then score about
-    the same, and the reported interval is too narrow. Only a "fitted" height is meant for use."""
+    the same, and the reported interval is too narrow. The same goes for a camera fitted less than
+    MIN_ABOVE_GROUND above the ground under it. Only a "fitted" height is meant for use."""
     pitch_sd = max(float(pitch_sd), PITCH_SD_FLOOR)
     h0, w0 = water.shape
     ysd = float(np.clip(yaw_sd, 0.5, 15.0))
@@ -788,8 +790,12 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
         flags.append("another pose fits as well: " + "; ".join(
             f"H {r['H']:.1f} m at offset ({r['pose'][0]:.0f}, {r['pose'][1]:.0f}) m, water {r['zw'] - zref:+.2f} m "
             f"(score {r['score']:.3f})" for r in rivals))
-    if np.isfinite(z_ground) and zw + H < z_ground - 0.5:
-        flags.append(f"camera {z_ground - zw - H:.1f} m below the DEM ground at its position")
+    low = bool(A < MIN_ABOVE_GROUND)                      # False without DEM ground (A is NaN)
+    if A < -0.5:
+        flags.append(f"camera {-A:.1f} m below the DEM ground at its position")
+    elif low:
+        flags.append(f"camera only {A:.1f} m above the DEM ground at its position (implausible below "
+                     f"{MIN_ABOVE_GROUND:g} m: the position, water level or orientation is probably off)")
     if over_water:
         flags.append("the fitted position is over water in the bare-earth DEM (bridge or pier mount?): "
                      "the height above ground is the height above the water or channel below, "
@@ -818,6 +824,8 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
         note = "far shoreline only; height not constrained"
     elif weak:
         note = "weak shoreline match; height not reliable"
+    elif low:
+        note = "too close to the ground; height not reliable"
     elif constrained == "none":
         note = "not constrained"
     elif constrained != "both":

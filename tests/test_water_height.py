@@ -1,5 +1,6 @@
 """Camera height above water from a synthetic channel."""
 import numpy as np
+import pytest
 
 from hivis_orient.api.dem import Dem
 from hivis_orient.evidence import water_height as wh
@@ -229,16 +230,19 @@ def test_refinement_stays_within_the_yaw_limit():
         assert 4.0 < r["pose"][2] <= 5.0 + 1e-6
 
 
-def test_weak_shoreline_match_is_not_given_as_fitted(monkeypatch):
+@pytest.mark.parametrize("limit, value, note, flag", [
+    ("WEAK_SHORE", 1.01, "weak shoreline match; height not reliable", "weak shoreline match"),   # even a perfect one
+    ("MIN_ABOVE_GROUND", 50.0, "too close to the ground; height not reliable", "camera only")])
+def test_implausible_fits_are_not_given_as_fitted(monkeypatch, limit, value, note, flag):
     monkeypatch.setattr(wh, "N_CANDIDATES", 1)
     monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 4))
     monkeypatch.setattr(wh, "FINE_WIDTH", 100)
     monkeypatch.setattr(wh, "NM_MAXFEV", 12)
-    monkeypatch.setattr(wh, "WEAK_SHORE", 1.01)              # even a perfect match counts as weak
+    monkeypatch.setattr(wh, limit, value)
     terr = _terrain()
     cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
     water, valid = _observed(cam, terr, 8.0)
     fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
-    assert fit.note == "weak shoreline match; height not reliable"
-    assert any(f.startswith("weak shoreline match") for f in fit.flags)
+    assert fit.note == note
+    assert any(f.startswith(flag) for f in fit.flags)
     assert abs(fit.dyaw) <= 1.0 + 1e-6
