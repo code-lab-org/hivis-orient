@@ -34,7 +34,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from .config import Settings
 
@@ -273,7 +272,7 @@ def _run(args_tuple):
 
 
 def main(argv=None) -> None:
-    from .height import _init
+    from .height import _init, update_summary
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("cam_ids", nargs="*")
     ap.add_argument("--source", default="outputs_all")
@@ -286,7 +285,6 @@ def main(argv=None) -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out) for c in cams]
-    rows = []
     with ProcessPoolExecutor(max_workers=a.workers, initializer=_init, initargs=(4,)) as ex:
         futs = {ex.submit(_run, j): j[0] for j in jobs}
         for k, f in enumerate(as_completed(futs), 1):
@@ -294,12 +292,11 @@ def main(argv=None) -> None:
                 got = f.result()
             except Exception as e:  # noqa: BLE001
                 got = [{"camId": futs[f], "verdict": f"error: {e}"}]
-            rows += got
             for r in got:
                 print(f"[{k}/{len(jobs)}] {r['camId']} {r.get('epoch', '')} ({r.get('confidence')}, "
                       f"pitch {r.get('pitch_deg')}, k1 {r.get('k1')}): {r.get('verdict')} "
                       f"[{r.get('pitch_correction_min_deg')}, {r.get('pitch_correction_max_deg')}]", flush=True)
-            pd.DataFrame(rows).to_csv(out / "horizon_summary.csv", index=False)
+            update_summary(out / "horizon_summary.csv", got)
 
 
 if __name__ == "__main__":

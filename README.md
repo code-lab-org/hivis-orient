@@ -242,7 +242,7 @@ Estimates the height of the camera above the ground where it is mounted. This is
 - Heights are given against the ground of the TAT-C HIVIS catalog at the gauge position (`--tatc-table`, default: the sibling `tatc` repository's `hivis.csv`), so that `ground + height` is the camera's elevation. The catalog's vertical datum is respected; Hawaii's local mean sea level is kept as given, and Guam, American Samoa and the Northern Mariana Islands are not converted.
 - `--no-gauge` uses the lidar water surface only. `--no-yaw-check` skips the yaw scan.
 
-Writes `height.json` and `height_fit.png` per epoch, and `height_summary.csv`.
+Writes `height.json` and `height_fit.png` per epoch, and `height_summary.csv`. Rerunning some cameras into the same `--out` replaces their rows in the summary and keeps the others; the horizon check does the same.
 
 ### Horizon check (`hivis_orient.horizon_check`)
 
