@@ -79,7 +79,7 @@ Global options:
 
 Without a key, NIMS allows 2,000 requests per hour per IP address and answers `429 OVER_RATE_LIMIT` beyond that. The pipeline therefore spaces keyless NIMS requests at least 1.9 s apart in aggregate over all batch workers, and it lists a camera's frames one calendar quarter at a time instead of one day at a time. That is about 5 listing requests per camera instead of about 65. A quarter that hits the listing limit is split in half until it fits. Closed quarters are cached.
 
-The optional `WATERDATA_API_KEY` environment variable takes your own api.data.gov key, which has a higher limit; NIMS requests are then spaced 0.25 s apart. The pipeline works without one.
+The optional `WATERDATA_API_KEY` environment variable takes your own api.data.gov key, which has a higher limit; NIMS requests are then spaced 0.25 s apart. The pipeline works without one. The camera-height tool's gauge requests go to the same host, with the same key and spacing.
 
 ## Data sources (public, no credentials)
 
@@ -89,7 +89,7 @@ The optional `WATERDATA_API_KEY` environment variable takes your own api.data.go
 | S3 `https://usgs-nims-images.s3.amazonaws.com/{overlay,720,thumbnail}/{camId}/` | images (720p used by default) |
 | NLDI `https://api.water.usgs.gov/nldi/` | NHD flowlines at the gauge, giving the local downstream flow bearing |
 | NHD MapServer `https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/6` | high-resolution flowlines near the camera, used for the flow bearing where NLDI has none (Alaska, many Wisconsin gauges) |
-| NWIS `https://waterservices.usgs.gov/nwis/` (`site`, `iv`) | gauge datum and stage at the frame times, for the camera-height water level |
+| USGS water data API `https://api.waterdata.usgs.gov/ogcapi/v1/` (`continuous`, `monitoring-locations`, `time-series-metadata`) | gauge datum and stage at the frame times, for the camera-height water level |
 | Open-Meteo archive (ERA5) | hourly cloud cover, used to pick clear and overcast days |
 | USGS National Map `USGSImageryOnly` tiles | orthoimagery for the field-of-view map |
 | USGS 3DEP `3DEPElevation/ImageServer/exportImage` | bare-earth DEM around the camera for E7 (≈6 m to 3 km, ≈40 m to 25 km), and 1 m lidar within 400 m for camera height |
