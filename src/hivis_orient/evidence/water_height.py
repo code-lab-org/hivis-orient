@@ -24,8 +24,9 @@ camera's distance from the NIMS position: the IoU alone is dominated by open wat
 many wrong poses match. Heights below ``H_MIN`` above the water are not considered.
 
 The reported interval is the range of H whose profile score (pose and water level
-re-optimised at each fixed H) is within ``SCORE_TOL`` of the maximum, widened by refitting with the pitch moved by its standard error (pitch and H trade
-off directly: the depression of the shoreline fixes H / distance).
+re-optimised at each fixed H) is within ``SCORE_TOL`` of the maximum, widened by refitting
+with the pitch moved by its standard error (pitch and H trade off directly: the depression of
+the shoreline fixes H / distance).
 
 The camera elevation z_w + H minus the DEM ground at the fitted position is the height above
 the ground (the quantity of interest); its interval is taken over every profiled solution
@@ -39,7 +40,8 @@ the sampled days, so H is the height above a typical water level, good to the st
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 import numpy as np
 
@@ -327,6 +329,19 @@ class HeightFit:
                 "yaw_check": self.yaw_check, "flags": self.flags}
 
 
+class Solution(NamedTuple):
+    """A camera pose with its water level and height above it, and how well it matches."""
+    score: float
+    pose: np.ndarray                      # dx, dy (m), dyaw (deg)
+    zw: float
+    H: float
+
+    @property
+    def elevation(self) -> float:
+        """Camera elevation (DEM datum)."""
+        return self.zw + self.H
+
+
 def _boundary(m: np.ndarray, dom: np.ndarray) -> np.ndarray:
     """Pixels of masks ``m`` (..., h, w) on a water/non-water edge with a 4-neighbour, both
     inside the domain ``dom`` (h, w)."""
@@ -495,18 +510,18 @@ class _Objective:
         return float(sc[iz, ih]), float(zws[iz]), float(Hs[ih])
 
 
-def _nelder_mead(obj: _Objective, x0, scale, zws, Hs, maxfev: int = NM_MAXFEV) -> dict:
+def _nelder_mead(obj: _Objective, x0, scale, zws, Hs, maxfev: int = NM_MAXFEV) -> Solution:
     """Maximise the score over (dx, dy, dyaw) by Nelder-Mead; the score is a staircase in
     the pose, which Nelder-Mead tolerates better than gradient or coordinate searches."""
     from scipy.optimize import minimize
     x0 = np.asarray(x0, float)
-    best = {"score": -np.inf, "zw": float(np.atleast_1d(zws)[0]), "H": float(np.atleast_1d(Hs)[0]),
-            "pose": x0.copy()}
+    best = Solution(-np.inf, x0.copy(), float(np.atleast_1d(zws)[0]), float(np.atleast_1d(Hs)[0]))
 
     def f(p):
+        nonlocal best
         sc, zw, H = obj(p, zws, Hs)
-        if sc > best["score"]:
-            best.update(score=sc, zw=zw, H=H, pose=np.array(p, float))
+        if sc > best.score:
+            best = Solution(sc, np.array(p, float), zw, H)
         return -sc
 
     step = np.where(np.abs(x0 + scale) > obj.bounds, -1.0, 1.0) * scale      # start inside the search
@@ -548,20 +563,280 @@ def _yaw_scan(sc: "_Scorer", zws, yaw0: float, ysd: float, xy_radius: float,
             "prefers_other": bool(not inside[i] and curve[i] - curve[j] >= YAW_FLAG_MARGIN)}
 
 
+# ------------------------------------------------------------------ the steps of the fit
+class _View(NamedTuple):
+    """The masks at one image width, for the pixels whose rays reach the water plane."""
+    rays: Rays
+    obs: np.ndarray                       # segmented water, per ray
+    valid: np.ndarray                     # (h, w)
+
+    def scorer(self, terr: Terrain, steps: np.ndarray) -> _Scorer:
+        return _Scorer(self.rays, terr, self.obs, max(1, round(SHORE_TOL_FRAC * self.rays.shape[1])), steps)
+
+    def image(self, values: np.ndarray) -> np.ndarray:
+        """A (h, w) mask from one value per ray."""
+        out = np.zeros(self.valid.size, bool)
+        out[self.rays.idx] = values
+        return out.reshape(self.valid.shape)
+
+
+@dataclass
+class _Problem:
+    """What stays fixed during a fit: the camera model, the masks, the terrain and the search limits."""
+    cam: Camera
+    water: np.ndarray
+    valid: np.ndarray
+    terr: Terrain
+    zref: float                           # water level of the lidar
+    levels: np.ndarray                    # water levels of the grid search
+    level_limits: tuple[float, float]
+    yaw_sd: float
+    pitch_sd: float
+    xy_radius: float
+    workers: int | None
+
+    @property
+    def xy_step(self) -> float:
+        return self.xy_radius / 5
+
+    @property
+    def scale(self) -> tuple[float, float, float]:
+        """First steps of the refinement in dx, dy, dyaw."""
+        return self.xy_step / 2, self.xy_step / 2, max(0.25, self.yaw_sd / 2)
+
+    def levels_near(self, z0: float) -> np.ndarray:
+        return np.unique(np.clip(z0 + ZW_FINE, *self.level_limits))
+
+    def ground(self, dx: float, dy: float) -> float:
+        return float(self.terr.dems[0].sample(np.array([self.terr.x0 + dx]), np.array([self.terr.y0 + dy]))[0])
+
+
+class _Coarse(NamedTuple):
+    """The grid search: every score, and the best level and height of each pose, best first."""
+    poses: np.ndarray                     # (P, 3)
+    scores: np.ndarray                    # (P, levels, H_GRID)
+    ranked: list[Solution]
+
+
+def _view(cam: Camera, water: np.ndarray, valid: np.ndarray, width: int, band: np.ndarray | None = None) -> _View:
+    """The masks at ``width``, limited to the pixels of ``band`` if given."""
+    h = max(8, int(round(water.shape[0] * width / water.shape[1])))
+    v = _resize(valid, width, h, all_of=True)
+    rays = fit_rays(cam, v if band is None else v & band)
+    return _View(rays, _resize(water, width, h).ravel()[rays.idx], v)
+
+
+def _unusable(coarse: _View, fine: _View, terr: Terrain) -> str | None:
+    """Why the view cannot give a height, or None."""
+    if coarse.rays.idx.size < 50:
+        return "too few image pixels below the horizon"
+    if coarse.obs.mean() < MIN_WATER_FRAC:
+        return f"too little water in view ({100 * coarse.obs.mean():.1f}% of the pixels below the horizon)"
+    shore = fine.scorer(terr, S_FINE).n_shore
+    if shore < MIN_SHORE_PX:
+        return f"no shoreline in view ({shore} edge pixels between water and land)"
+    return None
+
+
+def _search(p: _Problem, scorer: _Scorer) -> _Coarse:
+    """Step 1: scores on a grid of camera offsets and yaw corrections, each with every water
+    level and height."""
+    grid = np.arange(-p.xy_radius, p.xy_radius + 1e-6, p.xy_step)
+    dyaws = np.linspace(-2 * p.yaw_sd, 2 * p.yaw_sd, int(min(9, 2 * np.ceil(p.yaw_sd) + 1)))
+    poses = np.array([(dx, dy, dyaw) for dyaw in dyaws for dx in grid for dy in grid])
+    scorer._hits(H_GRID)                                      # shared by the threads
+    scores = np.stack(pmap(lambda q: scorer(tuple(q), p.levels, H_GRID), poses, p.workers))
+    flat = scores.reshape(len(poses), -1)
+    ranked = [Solution(float(f[k]), pose, float(p.levels[k // len(H_GRID)]), float(H_GRID[k % len(H_GRID)]))
+              for f, pose, k in zip(flat, poses, flat.argmax(1))]
+    ranked.sort(key=lambda s: (-s.score, np.hypot(s.pose[0], s.pose[1])))
+    return _Coarse(poses, scores, ranked)
+
+
+def _starts(ranked: list[Solution], yaw_sd: float) -> list[Solution]:
+    """The best N_CANDIDATES coarse solutions that differ in height, water level or yaw."""
+    out: list[Solution] = []
+    for s in ranked:
+        if len(out) == N_CANDIDATES:
+            break
+        if all(abs(s.H - u.H) > 0.15 * u.H + 0.3 or abs(s.zw - u.zw) > 0.4 or abs(s.pose[2] - u.pose[2]) > yaw_sd
+               for u in out):
+            out.append(s)
+    return out
+
+
+def _band(p: _Problem, coarse: _View, starts: list[Solution], shape: tuple[int, int]) -> np.ndarray:
+    """The part of a ``shape`` image within BAND_FRAC of water, segmented or predicted by a start."""
+    import cv2
+    near = coarse.obs.copy()
+    for s in starts:
+        near |= predict_water(ray_profiles(coarse.rays, p.terr, *s.pose, steps=S_COARSE), S_COARSE,
+                              coarse.rays.tan_dep, [s.zw], [s.H])[0, 0]
+    h, w = shape
+    k = 2 * int(BAND_FRAC * w) + 1
+    return cv2.dilate(cv2.resize(coarse.image(near).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST),
+                      np.ones((k, k), np.uint8)) > 0
+
+
+def _refine(p: _Problem, obj: _Objective, starts: list[Solution]) -> list[Solution]:
+    """Step 2: each start optimised over pose, water level and height; best first."""
+    out = []
+    for s in starts:
+        Hs = np.unique(np.round(np.arange(max(H_MIN, s.H * 0.6), s.H * 1.6 + 0.5, max(0.05, s.H / 40)), 2))
+        out.append(_nelder_mead(obj, s.pose, p.scale, p.levels_near(s.zw), Hs))
+    return sorted(out, key=lambda s: -s.score)
+
+
+def _profile(p: _Problem, obj: _Objective, coarse: _Coarse, best: Solution) -> tuple[list[Solution], Solution]:
+    """Step 3: the best solution at each of a range of fixed heights, in order of height, and the
+    best of all (included in them: it may come from a candidate between the heights)."""
+    heights = np.unique(np.round(np.concatenate([PROFILE_GRID, best.H * PROFILE_NEAR]), 2))
+    small = tuple(v / 2 for v in p.scale)
+    found: dict[int, Solution] = {}
+    seeded: set[tuple[int, int]] = set()     # (j, k): height j was started from neighbour k's pose
+
+    def fit_at(j: int, pose, z0: float) -> Solution:
+        return _nelder_mead(obj, pose, small, p.levels_near(z0), heights[j:j + 1], maxfev=NM_MAXFEV // 2)
+
+    # Outwards from the best height. Each starts from the best of: the best coarse pose for that
+    # height, the poses found for the neighbouring heights, and the best pose so far.
+    for j in np.argsort(np.abs(heights - best.H)):
+        at_h = coarse.scores[:, :, int(np.argmin(np.abs(H_GRID - heights[j])))]
+        i, iz = np.unravel_index(int(np.argmax(at_h)), at_h.shape)
+        cands = [(coarse.poses[i], float(p.levels[iz]))]
+        for k in (j - 1, j + 1):
+            if k in found:
+                cands.append((found[k].pose, found[k].zw))
+                seeded.add((j, k))
+        cands.append((best.pose, best.zw))
+        found[j] = fit_at(j, *max(cands, key=lambda c: obj(c[0], p.levels_near(c[1]), heights[j:j + 1])[0]))
+        if found[j].score > best.score + 1e-9:
+            best = found[j]
+    # The outward sweep starts each height only from the neighbour nearer the best fit, so a
+    # point the optimiser misses drags the points beyond it down too. Re-fit any point left
+    # below a neighbour from that neighbour's pose: a dip from an optimiser miss is not a
+    # property of the view.
+    for _ in range(REFIT_PASSES):
+        redo = [(j, k) for j in found for k in (j - 1, j + 1)
+                if k in found and (j, k) not in seeded and found[k].score - found[j].score > DIP_TOL]
+        if not redo:
+            break
+        for j, k in redo:
+            seeded.add((j, k))
+            r = fit_at(j, found[k].pose, found[k].zw)
+            if r.score > found[j].score + 1e-9:
+                found[j] = r
+                seeded.difference_update({(j - 1, j), (j + 1, j)})   # its neighbours may gain from it
+                if r.score > best.score + 1e-9:
+                    best = r
+    return sorted([*found.values(), best], key=lambda s: s.H), best
+
+
+def _pitch_check(p: _Problem, best: Solution) -> dict[str, float]:
+    """The height (only) refitted with the pitch moved by -+``pitch_sd``."""
+    Hs = np.unique(np.round(np.arange(max(H_MIN, best.H * 0.5), best.H * 1.8, max(0.05, best.H / 100)), 2))
+    out = {}
+    for d in (-p.pitch_sd, p.pitch_sd):
+        view = _view(replace(p.cam, pitch=p.cam.pitch + d), p.water, p.valid, FINE_WIDTH)
+        sc = view.scorer(p.terr, S_FINE)(tuple(best.pose), p.levels_near(best.zw), Hs).max(0)
+        out[f"{d:+.2f}"] = float(Hs[int(np.argmax(sc))])
+    return out
+
+
+def _span(values) -> tuple[float, float]:
+    """(lowest, highest) of the finite values; NaN where there are none."""
+    v = [float(x) for x in values if np.isfinite(x)]
+    return (min(v), max(v)) if v else (np.nan, np.nan)
+
+
+def _labels(fit: HeightFit, xy_radius: float, yaw_sd: float, rivals: list[Solution]) -> tuple[str, list[str]]:
+    """Step 4: the note (what the height is good for; only "fitted" is meant for use) and the flags of
+    a finished fit. ``rivals`` are different solutions that match about as well."""
+    H, A, iou, zref = fit.H, fit.A, fit.iou, fit.z_w_ref
+    prof_H, prof = fit.profile_H, fit.profile_iou
+    match = fit.shore_f * iou
+    at_edge = max(abs(fit.dx), abs(fit.dy)) >= xy_radius - 1e-6
+    fits_lowest, fits_highest = prof[0] >= fit.score - SCORE_TOL, prof[-1] >= fit.score - SCORE_TOL
+    # irregular: a point still well below both neighbours after the re-fits (a steep but smooth
+    # peak, or a second mode, is not irregular)
+    irregular = bool((np.minimum(prof[:-2], prof[2:]) - prof[1:-1] > JAGGED).any())
+    low = A < MIN_ABOVE_GROUND                            # False without DEM ground (A is NaN)
+    sens = fit.pitch_sensitivity
+    far = H > 0 and (sens / H > FAR_SHORE_REL or sens > FAR_SHORE_M_PER_DEG)
+    weak = match < WEAK_SHORE
+
+    flags = []
+    if at_edge:
+        flags.append(f"camera offset at the edge of the search ({xy_radius:g} m)")
+    if yaw_sd > 0.5 and abs(fit.dyaw) >= 2 * yaw_sd - YAW_EDGE:
+        flags.append("yaw correction at the edge of the search")
+    if H >= H_GRID.max() - 1:
+        flags.append("height at the top of the search range")
+    if fits_lowest and fits_highest:
+        flags.append(f"height not constrained by this view: heights {prof_H[0]:g}-{prof_H[-1]:g} m fit "
+                     f"within {SCORE_TOL} of the best score (e.g. no near shoreline in view)")
+    elif fits_lowest:
+        flags.append(f"only an upper bound: heights down to {prof_H[0]:g} m (the lowest profiled) fit as well")
+    elif fits_highest:
+        flags.append(f"only a lower bound: heights up to {prof_H[-1]:g} m (the highest profiled) fit as well")
+    if irregular:
+        flags.append("irregular height profile (the fit is not well behaved; interval unreliable)")
+    if rivals:
+        flags.append("another pose fits as well: " + "; ".join(
+            f"H {r.H:.1f} m at offset ({r.pose[0]:.0f}, {r.pose[1]:.0f}) m, water {r.zw - zref:+.2f} m "
+            f"(score {r.score:.3f})" for r in rivals))
+    if A < -0.5:
+        flags.append(f"camera {-A:.1f} m below the DEM ground at its position")
+    elif low:
+        flags.append(f"camera only {A:.1f} m above the DEM ground at its position (implausible below "
+                     f"{MIN_ABOVE_GROUND:g} m: the position, water level or orientation is probably off)")
+    if fit.over_water:
+        flags.append("the fitted position is over water in the bare-earth DEM (bridge or pier mount?): "
+                     "the height above ground is the height above the water or channel below, "
+                     "not above the mounting structure")
+    if fit.ground_relief > 2.0:
+        flags.append(f"steep ground at the camera: the ground varies {fit.ground_relief:.1f} m within "
+                     f"{RELIEF_RADIUS_M:g} m, so position errors change the height above ground")
+    if abs(fit.z_w_gauge - zref) > GAUGE_DIFF_NOTE:       # False without a gauge (NaN)
+        flags.append(f"gauge water level {fit.z_w_gauge - zref:+.2f} m from the lidar's flattened water surface")
+    if far:
+        flags.append(f"far shoreline only: a 1 deg pitch error moves the height by {sens:.1f} m "
+                     f"({100 * sens / H:.0f}%); the height is not constrained by this view")
+    if iou < MIN_IOU:
+        flags.append(f"poor match (IoU {iou:.2f})")
+    elif weak:
+        flags.append(f"weak shoreline match (shoreline F x IoU {match:.2f} over the whole image)")
+
+    # the most serious problem names the fit
+    for problem, note in ((iou < MIN_IOU, "poor match; height not reliable"),
+                          (at_edge, "unreliable (camera offset at the edge of the search)"),
+                          (far, "far shoreline only; height not constrained"),
+                          (weak, "weak shoreline match; height not reliable"),
+                          (low, "too close to the ground; height not reliable"),
+                          (fits_lowest and fits_highest, "not constrained"),
+                          (fits_lowest, "upper bound only"),
+                          (fits_highest, "lower bound only"),
+                          (irregular, "fitted (irregular profile)")):
+        if problem:
+            return note, flags
+    return "fitted", flags
+
+
 def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
                yaw_sd: float = 1.0, pitch_sd: float = 0.3, xy_radius: float = 40.0,
                water_level: tuple[float, float] | None = None, yaw_check: bool = False,
                workers: int | None = None) -> HeightFit:
     """Fit the camera height above the water from image masks of any resolution.
 
-    1. Grid search of camera offset and yaw correction on a COARSE_WIDTH image, with grids
+    1. :func:`_search`: grid search of camera offset and yaw correction on a COARSE_WIDTH image, with grids
        of water level and height at every pose.
-    2. Nelder-Mead from the N_CANDIDATES best coarse poses that differ in height, water
+    2. :func:`_refine`: Nelder-Mead from the N_CANDIDATES best coarse poses that differ in height, water
        level or yaw, on a FINE_WIDTH image. The yaw correction stays within the +-2 ``yaw_sd``
        of the grid search.
-    3. Profile: the height fixed at values from 0.5 to 40 m (and near the best), the pose
+    3. :func:`_profile`: the height fixed at values from 0.5 to 40 m (and near the best), the pose
        and water level re-optimised for each. The interval is the range of heights whose profile
-       score is within SCORE_TOL of the best, widened by the effect of the pitch error.
+       score is within SCORE_TOL of the best, widened by the effect of the pitch error (:func:`_pitch_check`).
+    4. :func:`_labels`: the note and the flags, from the finished fit alone.
 
     The water level is searched within ZW_RANGE of the lidar's flattened water surface, or,
     given ``water_level`` (level, tolerance) from a gauge at the frame times in the DEM's
@@ -579,273 +854,67 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     the same, and the reported interval is too narrow. The same goes for a camera fitted less than
     MIN_ABOVE_GROUND above the ground under it. Only a "fitted" height is meant for use."""
     pitch_sd = max(float(pitch_sd), PITCH_SD_FLOOR)
-    h0, w0 = water.shape
-    ysd = float(np.clip(yaw_sd, 0.5, 15.0))
+    yaw_sd = float(np.clip(yaw_sd, 0.5, 15.0))
+    small, whole = (_view(cam, water, valid, w) for w in (COARSE_WIDTH, FINE_WIDTH))
+    reason = _unusable(small, whole, terr)
+    if reason:
+        return HeightFit(False, reason)
 
-    def masks(w, band=None):
-        h = max(8, int(round(h0 * w / w0)))
-        v = _resize(valid, w, h, all_of=True)
-        rays = fit_rays(cam, v if band is None else v & band)
-        return rays, _resize(water, w, h).ravel()[rays.idx], v
-
-    rays_c, obs_c, valid_c = masks(COARSE_WIDTH)
-    if rays_c.idx.size < 50:
-        return HeightFit(False, "too few image pixels below the horizon")
-    if obs_c.mean() < MIN_WATER_FRAC:
-        return HeightFit(False, f"too little water in view ({100 * obs_c.mean():.1f}% of the pixels below the horizon)")
-    full_f = masks(FINE_WIDTH)
-    shore = _Scorer(full_f[0], terr, full_f[1], max(1, round(SHORE_TOL_FRAC * FINE_WIDTH)), S_FINE).n_shore
-    if shore < MIN_SHORE_PX:
-        return HeightFit(False, f"no shoreline in view ({shore} edge pixels between water and land)")
     zref = water_level_reference(terr)
     if water_level is not None:
         zg, ztol = float(water_level[0]), float(water_level[1])
-        zws, zlim = zg + ztol * GAUGE_GRID, (zg - ztol, zg + ztol)
-        if zlim[0] < zref:          # below the lidar's water: its channel is still water
-            terr = carve_water(terr, zref, zlim[0] - CARVE_MARGIN_M)
+        levels, limits = zg + ztol * GAUGE_GRID, (zg - ztol, zg + ztol)
+        if limits[0] < zref:        # below the lidar's water: its channel is still water
+            terr = carve_water(terr, zref, limits[0] - CARVE_MARGIN_M)
     else:
         # without a gauge a level below the lidar's surface cannot be told from the image
-        zws, zlim = zref + ZW_OFFSETS, (zref + ZW_RANGE[0], zref + ZW_RANGE[1])
-    sc_c = _Scorer(rays_c, terr, obs_c, max(1, round(SHORE_TOL_FRAC * COARSE_WIDTH)), S_COARSE)
-    # ---- 1. coarse grid: IoU for every pose, water level and height ----------------------------
-    step = xy_radius / 5
-    grid = np.arange(-xy_radius, xy_radius + 1e-6, step)
-    n_yaw = int(min(9, 2 * np.ceil(ysd) + 1))
-    dyaws = np.linspace(-2 * ysd, 2 * ysd, n_yaw)
-    poses = np.array([(dx, dy, dyaw) for dyaw in dyaws for dx in grid for dy in grid])
-    sc_c._hits(H_GRID)                                        # shared by the threads
-    C = np.stack(pmap(lambda p: sc_c(tuple(p), zws, H_GRID), poses, workers))  # (P, Z, H)
-    flat = C.reshape(len(poses), -1)
-    top = flat.max(1)
-    arg = flat.argmax(1)
-    coarse = [(float(top[i]), *poses[i], float(zws[arg[i] // len(H_GRID)]), float(H_GRID[arg[i] % len(H_GRID)]))
-              for i in range(len(poses))]
-    coarse.sort(key=lambda t: (-t[0], np.hypot(t[1], t[2])))
-    ycheck = _yaw_scan(sc_c, zws, cam.yaw, ysd, xy_radius, workers) if yaw_check else {}
-    near_best = [t for t in coarse if t[0] >= coarse[0][0] - COARSE_TIE]
-    coarse_range = (min(t[5] for t in near_best), max(t[5] for t in near_best))
+        zg = ztol = np.nan
+        levels, limits = zref + ZW_OFFSETS, (zref + ZW_RANGE[0], zref + ZW_RANGE[1])
+    p = _Problem(cam, water, valid, terr, zref, levels, limits, yaw_sd, pitch_sd, xy_radius, workers)
 
-    starts = []
-    for t in coarse:
-        if len(starts) == N_CANDIDATES:
-            break
-        if all(abs(t[5] - u[5]) > 0.15 * u[5] + 0.3 or abs(t[4] - u[4]) > 0.4 or abs(t[3] - u[3]) > ysd
-               for u in starts):
-            starts.append(t)
+    scorer = small.scorer(terr, S_COARSE)
+    coarse = _search(p, scorer)
+    yaw_scan = _yaw_scan(scorer, levels, cam.yaw, yaw_sd, xy_radius, workers) if yaw_check else {}
+    starts = _starts(coarse.ranked, yaw_sd)
+    # refined in a band around the water, where the shorelines are
+    near_water = _view(cam, water, valid, FINE_WIDTH, _band(p, small, starts, whole.valid.shape))
+    obj = _Objective(near_water.scorer(terr, S_FINE), xy_radius + p.xy_step, 2 * yaw_sd, workers)
+    refined = _refine(p, obj, starts)
+    profile, best = _profile(p, obj, coarse, refined[0])
+    pitch_check = _pitch_check(p, best)
+    log.info("height fit: %d coarse poses, %d fine evaluations", len(coarse.poses), obj.n)
 
-    # ---- 2. refine distinct candidates at fine resolution, in a band around the water --------
-    import cv2
-    hc, wc = valid_c.shape
-    near_water = np.zeros(hc * wc, bool)
-    near_water[rays_c.idx] = obs_c
-    for t in starts:
-        pr = predict_water(ray_profiles(rays_c, terr, *t[1:4], steps=S_COARSE), S_COARSE, rays_c.tan_dep,
-                           [t[4]], [t[5]])[0, 0]
-        near_water[rays_c.idx[pr]] = True
-    hf = max(8, int(round(h0 * FINE_WIDTH / w0)))
-    k = 2 * int(BAND_FRAC * FINE_WIDTH) + 1
-    band = cv2.dilate(cv2.resize(near_water.reshape(hc, wc).astype(np.uint8), (FINE_WIDTH, hf),
-                                 interpolation=cv2.INTER_NEAREST), np.ones((k, k), np.uint8)) > 0
-    rays_f, obs_f, valid_f = masks(FINE_WIDTH, band)
-    sc_f = _Scorer(rays_f, terr, obs_f, max(1, round(SHORE_TOL_FRAC * FINE_WIDTH)), S_FINE)
-    obj = _Objective(sc_f, xy_radius + step, 2 * ysd, workers)
-    scale = (step / 2, step / 2, max(0.25, ysd / 2))
-    refined = []
+    # intervals: every solution that matches about as well, and the heights at the moved pitch
+    # (at a fixed pose the pitch moves the camera elevation, hence A, by the same amount as H)
+    rivals = [r for r in refined if r.score >= best.score - SCORE_TOL and abs(r.H - best.H) > 0.15 * best.H]
+    as_good = [s for s in profile if s.score >= best.score - SCORE_TOL] + rivals
+    as_good += [best._replace(H=h) for h in pitch_check.values()]
+    H_lo, H_hi = _span(s.H for s in as_good)
+    zc_lo, zc_hi = _span(s.elevation for s in as_good)
+    A_lo, A_hi = _span(s.elevation - p.ground(*s.pose[:2]) for s in as_good)
 
-    def zgrid(z0):
-        return np.unique(np.clip(z0 + ZW_FINE, *zlim))
+    # the match over the whole image, and the ground at the camera
+    dx, dy, dyaw = (float(v) for v in best.pose)
+    _, iou, shore_f = whole.scorer(terr, S_FINE)((dx, dy, dyaw), [best.zw], [best.H], details=True)
+    seen = predict_water(ray_profiles(whole.rays, terr, dx, dy, dyaw), S_FINE, whole.rays.tan_dep,
+                         [best.zw], [best.H])[0, 0]
+    ground = p.ground(dx, dy)
+    ring = [p.ground(dx + RELIEF_RADIUS_M * np.sin(t), dy + RELIEF_RADIUS_M * np.cos(t))
+            for t in np.linspace(0, 2 * np.pi, 16, endpoint=False)] + [ground]
+    near_best = [s.H for s in coarse.ranked if s.score >= coarse.ranked[0].score - COARSE_TIE]
 
-    for t in starts:
-        fzw = zgrid(t[4])
-        fH = np.unique(np.round(np.arange(max(H_MIN, t[5] * 0.6), t[5] * 1.6 + 0.5, max(0.05, t[5] / 40)), 2))
-        refined.append(_nelder_mead(obj, t[1:4], scale, fzw, fH))
-    refined.sort(key=lambda r: -r["score"])
-    best = refined[0]
-
-    # ---- 3. profile over the height ---------------------------------------------------------
-    # Each fixed height starts from the better of: the best coarse pose for that height, and
-    # the pose found for the neighbouring height.
-    H0 = best["H"]
-    prof_H = np.unique(np.round(np.concatenate([PROFILE_GRID, H0 * PROFILE_NEAR]), 2))
-    prof_iou = np.full(len(prof_H), -1.0)
-    prof_pose: dict[int, tuple] = {}         # j -> (pose, water level)
-    seeded: set[tuple[int, int]] = set()     # (j, k): point j was started from neighbour k's pose
-    order = np.argsort(np.abs(prof_H - H0))
-    small = tuple(v / 2 for v in scale)
-    for j in order:
-        Hj = np.array([prof_H[j]])
-        ih = int(np.argmin(np.abs(H_GRID - prof_H[j])))
-        pi, iz = np.unravel_index(int(np.argmax(C[:, :, ih])), C.shape[:2])
-        cands = [(poses[pi], float(zws[iz]))]
-        for k2 in (j - 1, j + 1):
-            if k2 in prof_pose:
-                cands.append(prof_pose[k2])
-                seeded.add((j, k2))
-        cands.append((best["pose"], best["zw"]))
-        x0, z0 = max(cands, key=lambda c: obj(c[0], zgrid(c[1]), Hj)[0])
-        r = _nelder_mead(obj, x0, small, zgrid(z0), Hj, maxfev=NM_MAXFEV // 2)
-        prof_iou[j], prof_pose[j] = r["score"], (r["pose"], r["zw"])
-        if r["score"] > best["score"] + 1e-9:
-            best = r
-    # The outward sweep starts each height only from the neighbour nearer the best fit, so a
-    # point the optimiser misses drags the points beyond it down too. Re-fit any point left
-    # below a neighbour from that neighbour's pose: a dip from an optimiser miss is not a
-    # property of the view.
-    for _ in range(REFIT_PASSES):
-        redo = [(j, k) for j in prof_pose for k in (j - 1, j + 1)
-                if k in prof_pose and (j, k) not in seeded and prof_iou[k] - prof_iou[j] > DIP_TOL]
-        if not redo:
-            break
-        for j, k in redo:
-            seeded.add((j, k))
-            pose, z0 = prof_pose[k]
-            r = _nelder_mead(obj, pose, small, zgrid(z0), np.array([prof_H[j]]), maxfev=NM_MAXFEV // 2)
-            if r["score"] > prof_iou[j] + 1e-9:
-                prof_iou[j], prof_pose[j] = r["score"], (r["pose"], r["zw"])
-                seeded.difference_update({(j - 1, j), (j + 1, j)})   # its neighbours may gain from it
-                if r["score"] > best["score"] + 1e-9:
-                    best = r
-    score, zw, H = best["score"], best["zw"], best["H"]
-    dx, dy, dyaw = (float(v) for v in best["pose"])
-
-    def ground(px, py):
-        return float(terr.dems[0].sample(np.array([terr.x0 + px]), np.array([terr.y0 + py]))[0])
-
-    # the best fit is a profile point too (it may come from a candidate between grid heights)
-    sols = [(float(prof_H[j]), float(prof_iou[j]), prof_pose[j][0], prof_pose[j][1]) for j in prof_pose]
-    sols.append((H, score, best["pose"], zw))
-    sols.sort(key=lambda t: t[0])
-    prof_H = np.array([t[0] for t in sols])
-    prof_iou = np.array([t[1] for t in sols])
-    # height above the ground under the camera, for every profiled solution
-    prof_A = np.array([t[3] + t[0] - ground(t[2][0], t[2][1]) for t in sols])
-    ok = prof_iou >= score - SCORE_TOL
-    H_lo, H_hi = float(prof_H[ok].min()), float(prof_H[ok].max())
-    prof_zc = np.array([t[3] + t[0] for t in sols])          # camera elevation, DEM datum
-    zc_lo, zc_hi = float(prof_zc[ok].min()), float(prof_zc[ok].max())
-    A_ok = prof_A[ok & np.isfinite(prof_A)]
-    A_lo, A_hi = (float(A_ok.min()), float(A_ok.max())) if A_ok.size else (np.nan, np.nan)
-    rivals = [r for r in refined if r["score"] >= score - SCORE_TOL and abs(r["H"] - H) > 0.15 * H]
-    for r in rivals:
-        H_lo, H_hi = min(H_lo, r["H"]), max(H_hi, r["H"])
-        zc_lo, zc_hi = min(zc_lo, r["zw"] + r["H"]), max(zc_hi, r["zw"] + r["H"])
-        a = r["zw"] + r["H"] - ground(*r["pose"][:2])
-        if np.isfinite(a):
-            A_lo, A_hi = float(np.nanmin([A_lo, a])), float(np.nanmax([A_hi, a]))
-
-    # pitch sensitivity: refit H (only) with the pitch moved by +-pitch_sd
-    pitch_check = {}
-    fH = np.unique(np.round(np.arange(max(H_MIN, H * 0.5), H * 1.8, max(0.05, H / 100)), 2))
-    for sgn in (-1, 1):
-        c2 = Camera(cam.yaw, cam.pitch + sgn * pitch_sd, cam.roll, cam.f, cam.width, cam.height, cam.k1)
-        r2 = fit_rays(c2, valid_f)
-        o2 = _resize(water, valid_f.shape[1], valid_f.shape[0]).ravel()[r2.idx]
-        sc = _Scorer(r2, terr, o2, sc_f.tol, S_FINE)((dx, dy, dyaw), zgrid(zw), fH).max(0)
-        pitch_check[f"{sgn * pitch_sd:+.2f}"] = float(fH[int(np.argmax(sc))])
-    H_lo = min(H_lo, *pitch_check.values())
-    H_hi = max(H_hi, *pitch_check.values())
-    # at a fixed pose the pitch moves the camera elevation, hence A, by the same amount as H
-    zc_lo, zc_hi = min(zc_lo, *(zw + v for v in pitch_check.values())), max(zc_hi, *(zw + v for v in pitch_check.values()))
-    A_pc = [zw + v - ground(dx, dy) for v in pitch_check.values()]
-    A_lo, A_hi = float(np.nanmin([A_lo, *A_pc])), float(np.nanmax([A_hi, *A_pc]))
-
-    rays_f, obs_f, valid_f = full_f                       # whole image: final scores and the figure
-    _, iou_b, f_b = _Scorer(rays_f, terr, obs_f, sc_f.tol, S_FINE)((dx, dy, dyaw), [zw], [H], details=True)
-    iou_best, f_best = float(iou_b[0, 0]), float(f_b[0, 0])
-    hf, wf = valid_f.shape
-    prof = ray_profiles(rays_f, terr, dx, dy, dyaw)
-    pred = predict_water(prof, S_FINE, rays_f.tan_dep, [zw], [H])[0, 0]
-    pred_img = np.zeros(hf * wf, bool)
-    pred_img[rays_f.idx] = pred
-    obs_img = np.zeros(hf * wf, bool)
-    obs_img[rays_f.idx] = obs_f
-    z_ground = ground(dx, dy)
-    A = zw + H - z_ground
-    ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
-    ring = [ground(dx + RELIEF_RADIUS_M * np.sin(t), dy + RELIEF_RADIUS_M * np.cos(t)) for t in ang]
-    relief = float(np.nanmax(ring + [z_ground]) - np.nanmin(ring + [z_ground]))
-    over_water = bool(np.isfinite(z_ground) and z_ground <= zref + OVER_WATER_TOL)
-
-    flags = []
-    at_edge = max(abs(dx), abs(dy)) >= xy_radius - 1e-6
-    if at_edge:
-        flags.append(f"camera offset at the edge of the search ({xy_radius:g} m)")
-    if ysd > 0.5 and abs(dyaw) >= 2 * ysd - YAW_EDGE:
-        flags.append("yaw correction at the edge of the search")
-    if H >= H_GRID.max() - 1:
-        flags.append("height at the top of the search range")
-    constrained = "both"
-    if ok[0] and ok[-1]:
-        constrained = "none"
-        flags.append(f"height not constrained by this view: heights {prof_H[0]:g}-{prof_H[-1]:g} m fit "
-                     f"within {SCORE_TOL} of the best score (e.g. no near shoreline in view)")
-    elif ok[0]:
-        constrained = "upper"
-        flags.append(f"only an upper bound: heights down to {prof_H[0]:g} m (the lowest profiled) fit as well")
-    elif ok[-1]:
-        constrained = "lower"
-        flags.append(f"only a lower bound: heights up to {prof_H[-1]:g} m (the highest profiled) fit as well")
-    # irregular: a point still well below both neighbours after the re-fits (a steep but smooth
-    # peak, or a second mode, is not irregular)
-    dips = np.minimum(prof_iou[:-2], prof_iou[2:]) - prof_iou[1:-1]
-    jagged = bool((dips > JAGGED).any())
-    if jagged:
-        flags.append("irregular height profile (the fit is not well behaved; interval unreliable)")
-    if rivals:
-        flags.append("another pose fits as well: " + "; ".join(
-            f"H {r['H']:.1f} m at offset ({r['pose'][0]:.0f}, {r['pose'][1]:.0f}) m, water {r['zw'] - zref:+.2f} m "
-            f"(score {r['score']:.3f})" for r in rivals))
-    low = bool(A < MIN_ABOVE_GROUND)                      # False without DEM ground (A is NaN)
-    if A < -0.5:
-        flags.append(f"camera {-A:.1f} m below the DEM ground at its position")
-    elif low:
-        flags.append(f"camera only {A:.1f} m above the DEM ground at its position (implausible below "
-                     f"{MIN_ABOVE_GROUND:g} m: the position, water level or orientation is probably off)")
-    if over_water:
-        flags.append("the fitted position is over water in the bare-earth DEM (bridge or pier mount?): "
-                     "the height above ground is the height above the water or channel below, "
-                     "not above the mounting structure")
-    if relief > 2.0:
-        flags.append(f"steep ground at the camera: the ground varies {relief:.1f} m within "
-                     f"{RELIEF_RADIUS_M:g} m, so position errors change the height above ground")
-    if water_level is not None and abs(zg - zref) > GAUGE_DIFF_NOTE:
-        flags.append(f"gauge water level {zg - zref:+.2f} m from the lidar's flattened water surface")
-    pc = sorted(pitch_check.items(), key=lambda kv: float(kv[0]))
-    sens = abs(pc[-1][1] - pc[0][1]) / (2 * pitch_sd)
-    far = bool(H > 0 and (sens / H > FAR_SHORE_REL or sens > FAR_SHORE_M_PER_DEG))
-    if far:
-        flags.append(f"far shoreline only: a 1 deg pitch error moves the height by {sens:.1f} m "
-                     f"({100 * sens / H:.0f}%); the height is not constrained by this view")
-    weak = f_best * iou_best < WEAK_SHORE
-    if iou_best < MIN_IOU:
-        flags.append(f"poor match (IoU {iou_best:.2f})")
-    elif weak:
-        flags.append(f"weak shoreline match (shoreline F x IoU {f_best * iou_best:.2f} over the whole image)")
-    if iou_best < MIN_IOU:
-        note = "poor match; height not reliable"
-    elif at_edge:
-        note = "unreliable (camera offset at the edge of the search)"
-    elif far:
-        note = "far shoreline only; height not constrained"
-    elif weak:
-        note = "weak shoreline match; height not reliable"
-    elif low:
-        note = "too close to the ground; height not reliable"
-    elif constrained == "none":
-        note = "not constrained"
-    elif constrained != "both":
-        note = f"{constrained} bound only"
-    elif jagged:
-        note = "fitted (irregular profile)"
-    else:
-        note = "fitted"
-    log.info("height fit: %d coarse poses, %d fine evaluations", len(coarse), obj.n)
-    fit = HeightFit(True, note, float(H), H_lo, H_hi, dx, dy, dyaw, float(zw), zref, iou_best, z_ground,
-                    A, A_lo, A_hi, zc_lo, zc_hi, relief, over_water, coarse_range, flags, prof_H, prof_iou, prof_A,
-                    pitch_check, pred_img.reshape(hf, wf), obs_img.reshape(hf, wf), valid_f)
-    fit.score, fit.shore_f = float(score), f_best
-    fit.yaw_check = ycheck
-    fit.pitch_sensitivity = float(sens)
-    if water_level is not None:
-        fit.water_source, fit.z_w_gauge, fit.z_w_gauge_tol = "gauge", zg, ztol
+    fit = HeightFit(
+        True, "", H=best.H, H_lo=H_lo, H_hi=H_hi, dx=dx, dy=dy, dyaw=dyaw, z_w=best.zw, z_w_ref=zref,
+        iou=float(iou[0, 0]), shore_f=float(shore_f[0, 0]), score=best.score,
+        ground_at_camera=ground, A=best.elevation - ground, A_lo=A_lo, A_hi=A_hi, zc_lo=zc_lo, zc_hi=zc_hi,
+        ground_relief=float(np.nanmax(ring) - np.nanmin(ring)),
+        over_water=bool(np.isfinite(ground) and ground <= zref + OVER_WATER_TOL),
+        coarse_H_range=(min(near_best), max(near_best)),
+        profile_H=np.array([s.H for s in profile]), profile_iou=np.array([s.score for s in profile]),
+        profile_A=np.array([s.elevation - p.ground(*s.pose[:2]) for s in profile]),
+        pitch_check=pitch_check, yaw_check=yaw_scan,
+        pitch_sensitivity=abs(pitch_check[f"{pitch_sd:+.2f}"] - pitch_check[f"{-pitch_sd:+.2f}"]) / (2 * pitch_sd),
+        pred_mask=whole.image(seen), obs_mask=whole.image(whole.obs), valid_mask=whole.valid,
+        water_source="lidar" if water_level is None else "gauge", z_w_gauge=zg, z_w_gauge_tol=ztol)
+    fit.note, fit.flags = _labels(fit, xy_radius, yaw_sd, rivals)
     return fit
