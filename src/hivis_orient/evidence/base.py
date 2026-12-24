@@ -60,7 +60,9 @@ class Evidence:
         if self.axial:
             d["axial"] = True
         if self.ll_yaw is not None and np.isfinite(self.ll_yaw).any():
-            d["peak_yaw_deg"] = float(grid[int(np.nanargmax(self.ll_yaw))])
+            peak = float(grid[int(np.nanargmax(self.ll_yaw))])
+            # an axial curve has two equal peaks: report the one below 180, not whichever rounding favours
+            d["peak_yaw_deg"] = peak % 180.0 if self.axial else peak
             d["information_nats"] = information(self.ll_yaw)
         d.update({k: v for k, v in self.params.items()})
         return d

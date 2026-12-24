@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..ingest.cache import luminance_linear
+from ..parallel import pmap
 
 
 @dataclass
@@ -25,37 +26,43 @@ class Shading:
 
 def compute_shading(rgb: np.ndarray, ground: np.ndarray, lit_frames: np.ndarray,
                     groups: np.ndarray | None = None, shadow_ratio: float = 0.5,
-                    ref_pct: float = 90.0, min_group: int = 6) -> Shading:
+                    ref_pct: float = 90.0, min_group: int = 6, workers: int | None = None) -> Shading:
     """rgb: (N,h,w,3) uint8; ground: (h,w) bool; lit_frames: (N,) bool frames used for the reference.
 
     groups: optional (N,) labels (e.g. local date). A separate lit reference is built per
     group with enough lit frames, so seasonal changes (foliage, snow, water level) do not
     masquerade as shadow; within one day only the illumination moves.
     """
-    n = rgb.shape[0]
+    n, h = rgb.shape[:2]
     L = np.empty(rgb.shape[:3], np.float32)
-    for i in range(n):
-        L[i] = luminance_linear(rgb[i])
-    g = np.array([np.percentile(L[i][ground], 75) if ground.any() else np.percentile(L[i], 75)
-                  for i in range(n)], np.float32)
-    g = np.maximum(g, 1e-4)
-    L /= g[:, None, None]                         # in place to bound memory
+    g = np.empty(n, np.float32)
+    ground_px = ground if ground.any() else np.ones_like(ground)
+
+    def normalise(i: int) -> None:
+        lum = luminance_linear(rgb[i])
+        g[i] = max(np.float32(np.percentile(lum[ground_px], 75)), np.float32(1e-4))
+        L[i] = lum / g[i]
+
+    pmap(normalise, range(n), workers)
     sel = lit_frames if lit_frames.sum() >= 5 else np.ones(n, bool)
-    ref = np.maximum(np.percentile(L[sel], ref_pct, axis=0).astype(np.float32), 1e-4)
-    np.maximum(L, 1e-5, out=L)
-    if groups is None:
-        groups = np.zeros(n, int)
-    groups = np.asarray(groups)
-    for gval in np.unique(groups):
-        gi = np.flatnonzero(groups == gval)
-        gl = gi[sel[gi]]
-        r = ref if len(gl) < min_group else np.maximum(
-            np.percentile(L[gl], ref_pct, axis=0).astype(np.float32), 1e-4)
-        L[gi] /= r[None]
-    np.log(L, out=L)
-    lr = L
-    shadow = lr < np.log(shadow_ratio)
-    gm = ground[None]
+
+    def lit_reference(stack: np.ndarray) -> np.ndarray:
+        return np.maximum(np.percentile(stack, ref_pct, axis=0).astype(np.float32), 1e-4)
+
+    ref = np.stack(pmap(lambda y: lit_reference(L[sel, y]), range(h), workers))
+    groups = np.zeros(n, int) if groups is None else np.asarray(groups)
+    log_ratio = np.empty(L.shape, np.float16)
+    frac = np.empty(n, np.float32)
     denom = max(int(ground.sum()), 1)
-    frac = (shadow & gm).reshape(n, -1).sum(axis=1) / denom
-    return Shading(lr.astype(np.float16), ref, g, frac.astype(np.float32), shadow_ratio)
+
+    def ratios(gval) -> None:
+        gi = np.flatnonzero(groups == gval)
+        lr = np.maximum(L[gi], 1e-5)
+        lit = lr[sel[gi]]
+        lr /= ref if len(lit) < min_group else lit_reference(lit)
+        np.log(lr, out=lr)
+        log_ratio[gi] = lr
+        frac[gi] = ((lr < np.log(shadow_ratio)) & ground).reshape(len(gi), -1).sum(axis=1) / denom
+
+    pmap(ratios, np.unique(groups), workers)
+    return Shading(log_ratio, ref, g, frac, shadow_ratio)

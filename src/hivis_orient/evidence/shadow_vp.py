@@ -21,6 +21,7 @@ import numpy as np
 from scipy.special import logsumexp
 
 from ..geometry.camera import enu_dir, focal_from_hfov, rotations, vp_sin_error
+from ..parallel import pmap
 from .base import Context, Evidence
 
 PI_IN, SIGMA_DEG = 0.25, 2.0
@@ -73,6 +74,18 @@ def _persistence(segs_per_frame: list[np.ndarray], shape) -> np.ndarray:
 def yaw_loglik(segments: list[np.ndarray], sun_az: np.ndarray, grid: np.ndarray, prior,
                w: int, h: int, n_pitch: int = 5) -> np.ndarray:
     """Log-likelihood over yaw of per-frame shadow segments given solar azimuths."""
+    n = len(grid)
+    if n % 2 == 0 and np.allclose(grid[n // 2:] - grid[: n // 2], 180.0):
+        # yaw and yaw + 180 have the same vanishing points: compute one half
+        half = _yaw_loglik(segments, sun_az, grid[: n // 2], prior, w, h, n_pitch)
+        ll = np.concatenate([half, half])
+    else:
+        ll = _yaw_loglik(segments, sun_az, grid, prior, w, h, n_pitch)
+    return ll - ll.max()
+
+
+def _yaw_loglik(segments: list[np.ndarray], sun_az: np.ndarray, grid: np.ndarray, prior,
+                w: int, h: int, n_pitch: int) -> np.ndarray:
     f = focal_from_hfov(prior.hfov, w)
     K = np.array([[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1.0]])
     sun_h = enu_dir(np.asarray(sun_az), np.zeros(len(sun_az)))
@@ -95,8 +108,7 @@ def yaw_loglik(segments: list[np.ndarray], sun_az: np.ndarray, grid: np.ndarray,
                 + (1 - PI_IN) / (np.pi / 2)
             ll += np.log(dens).sum(axis=1) / len(s)                    # ~one segment per frame
         ll_p.append(ll)
-    ll = logsumexp(np.array(ll_p) + lw[:, None], axis=0)
-    return ll - ll.max()
+    return logsumexp(np.array(ll_p) + lw[:, None], axis=0)
 
 
 def run(ctx: Context, min_sun_el: float = 8.0, max_frames: int = 600) -> Evidence:
@@ -110,7 +122,7 @@ def run(ctx: Context, min_sun_el: float = 8.0, max_frames: int = 600) -> Evidenc
     region = (ctx.masks.ground | ctx.masks.water) & ~ctx.masks.overlay & ~ctx.masks.sky
     region = cv2.erode(region.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
     min_len = max(10.0, 0.04 * w)
-    segs = [shadow_segments(ctx.shading.log_ratio[i], region, min_len) for i in sel]
+    segs = pmap(lambda i: shadow_segments(ctx.shading.log_ratio[i], region, min_len), sel, ctx.settings.cpu_workers)
     pers = _persistence(segs, (h, w))
     clean = []
     for s in segs:

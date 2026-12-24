@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .parallel import default_workers
+
 NIMS_BASE = "https://api.waterdata.usgs.gov/nims/v0/"
 S3_BASE = "https://usgs-nims-images.s3.amazonaws.com/"
 NLDI_BASE = "https://api.water.usgs.gov/nldi/linked-data/"
@@ -39,12 +41,14 @@ class Settings:
     # Politeness: minimum seconds between requests to the same host.
     min_interval_api: float = 0.25    # with WATERDATA_API_KEY
     # Without a key api.waterdata.usgs.gov allows 2000 requests per hour per address (then 429
-    # OVER_RATE_LIMIT): keep below it. Batch mode multiplies this by the number of workers.
+    # OVER_RATE_LIMIT): keep below it. In batch mode it applies to all workers together.
     min_interval_api_keyless: float = 1.9
     min_interval_s3: float = 0.0
-    download_workers: int = 8
-    # Multiplies every per-host request interval (batch mode sets it to the number of worker
-    # processes, so the batch as a whole keeps to single-run rates).
+    download_workers: int = 8         # S3 download threads (batch mode shares out batch.MAX_BATCH_DOWNLOADS)
+    # Threads for decoding and analysing frames (batch mode: at most each worker's share of the CPUs)
+    cpu_workers: int = field(default_factory=default_workers)
+    # Multiplies every per-host request interval. Batch workers share their request slots
+    # (api.http.Pacer), so the batch as a whole keeps to single-run rates without it.
     throttle_scale: float = 1.0
     progress: bool = True             # download progress bars (off in batch workers)
 

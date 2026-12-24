@@ -1,4 +1,4 @@
-"""NIMS file listing: month-wise windows instead of one request per sampled day (no network)."""
+"""NIMS file listing: quarter-wise windows instead of one request per sampled day (no network)."""
 import numpy as np
 import pandas as pd
 
@@ -27,16 +27,16 @@ class FakeNims(NimsClient):
         return [_name(x) for x in t[::-1][:limit]]
 
 
-def test_month_windows_cover_the_range_and_split_when_full(tmp_path):
+def test_quarter_windows_cover_the_range_and_split_when_full(tmp_path):
     s = Settings(data_dir=tmp_path, output_dir=tmp_path / "out")
     nims = FakeNims(s, every=60)
     start, end = pd.Timestamp("2026-01-10 05:00", tz="UTC"), pd.Timestamp("2026-04-02", tz="UTC")
     files = nims.list_files_range(CAM, start, end)
-    assert len(nims.calls) == 4                              # Jan, Feb, Mar, Apr (partial)
+    assert len(nims.calls) == 2                              # Jan-Mar, Apr (partial)
     assert len(files) == len(set(files)) == int((end - start) / pd.Timedelta(hours=1))
     nims.calls.clear()
-    files2 = nims.list_files_range(CAM, start, end, limit=500)   # a month of hourly files > 500
-    assert sorted(files2) == sorted(files) and len(nims.calls) > 4
+    files2 = nims.list_files_range(CAM, start, end, limit=500)   # a quarter of hourly files > 500
+    assert sorted(files2) == sorted(files) and len(nims.calls) > 2
 
 
 class FakeWeather:
@@ -50,14 +50,14 @@ class FakeWeather:
                             index=idx)
 
 
-def test_sampling_a_year_needs_about_one_request_per_month(tmp_path):
+def test_sampling_a_year_needs_about_one_request_per_quarter(tmp_path):
     s = Settings(data_dir=tmp_path, output_dir=tmp_path / "out")
     nims = FakeNims(s, every=15)
     now = pd.Timestamp.now(tz="UTC").floor("D")
     cam = {"camId": CAM, "tz": "America/Chicago", "lat": 41.0, "lng": -96.0,
            "newestImageDT": now.isoformat(), "createdDate": (now - pd.Timedelta(days=800)).isoformat()}
     man = sample_camera(cam, s, nims, FakeWeather())
-    assert len(nims.calls) <= 14                               # was one request per sampled day
+    assert len(nims.calls) <= 6                               # was one request per sampled day
     days = man["date_local"].nunique()
     assert days >= 20 and len(man) > 20 * days                 # ~2 clear days a month, full days of frames
     assert (man["sun_el"] > s.min_sun_elevation_deg).all()
