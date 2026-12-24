@@ -58,7 +58,8 @@ PROFILE_NEAR = np.array([0.85, 0.92, 1.08, 1.15])
 JAGGED = 0.05                      # a profile point this far below both neighbours marks it irregular
 DIP_TOL = 0.02                     # profile points this far below a neighbour are re-fitted from its pose
 REFIT_PASSES = 3
-WEAK_SHORE = 0.6                   # shoreline F x IoU (whole image) below this is flagged as weak
+WEAK_SHORE = 0.6                   # shoreline F x IoU (whole image) below this is a weak match, not "fitted"
+YAW_EDGE = 0.2                     # deg: a yaw correction this close to its limit is flagged (the search's xatol)
 BAND_FRAC = 0.12                   # fine-stage pixels within this fraction of the width of water
 ZW_FINE = np.round(np.arange(-0.5, 0.51, 0.1), 2)
 COARSE_TIE = 0.02                  # coarse poses this close to the best score count as alternatives
@@ -475,14 +476,16 @@ class _Scorer:
 
 
 class _Objective:
-    """Best score over grids of water level and height at a pose."""
+    """Best score over grids of water level and height at a pose, -1 outside the search: camera
+    offsets up to ``bound`` (m) and yaw corrections up to ``yaw_bound`` (deg). Without the yaw
+    limit a weak shoreline match can turn the camera far from its measured direction."""
 
-    def __init__(self, scorer: _Scorer, bound: float):
-        self.scorer, self.bound = scorer, bound
+    def __init__(self, scorer: _Scorer, bound: float, yaw_bound: float):
+        self.scorer, self.bounds = scorer, np.array([bound, bound, yaw_bound]) + 1e-9
         self.n = 0
 
     def __call__(self, pose, zws, Hs) -> tuple[float, float, float]:
-        if abs(pose[0]) > self.bound or abs(pose[1]) > self.bound:
+        if (np.abs(pose) > self.bounds).any():
             return -1.0, float(zws[0]), float(Hs[0])
         self.n += 1
         sc = self.scorer(tuple(pose), zws, Hs, workers=default_workers())
@@ -504,7 +507,8 @@ def _nelder_mead(obj: _Objective, x0, scale, zws, Hs, maxfev: int = NM_MAXFEV) -
             best.update(score=sc, zw=zw, H=H, pose=np.array(p, float))
         return -sc
 
-    simplex = np.vstack([x0] + [x0 + np.eye(3)[i] * scale[i] for i in range(3)])
+    step = np.where(np.abs(x0 + scale) > obj.bounds, -1.0, 1.0) * scale      # start inside the search
+    simplex = np.vstack([x0, x0 + np.diag(step)])
     minimize(f, x0, method="Nelder-Mead",
              options={"initial_simplex": simplex, "xatol": 0.2, "fatol": 1e-4, "maxfev": maxfev})
     return best
@@ -548,7 +552,8 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     1. Grid search of camera offset and yaw correction on a COARSE_WIDTH image, with grids
        of water level and height at every pose.
     2. Nelder-Mead from the N_CANDIDATES best coarse poses that differ in height, water
-       level or yaw, on a FINE_WIDTH image.
+       level or yaw, on a FINE_WIDTH image. The yaw correction stays within the +-2 ``yaw_sd``
+       of the grid search.
     3. Profile: the height fixed at values from 0.5 to 40 m (and near the best), the pose
        and water level re-optimised for each. The interval is the range of heights whose profile
        score is within SCORE_TOL of the best, widened by the effect of the pitch error.
@@ -563,7 +568,9 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
 
     The pitch uncertainty is at least PITCH_SD_FLOOR. Where a 1 deg pitch change moves the
     height by more than FAR_SHORE_REL of it or by more than FAR_SHORE_M_PER_DEG, the
-    shorelines in view are too far away to constrain the height, and the note says so."""
+    shorelines in view are too far away to constrain the height, and the note says so. It also
+    says so where the shoreline match is weak (below WEAK_SHORE): many poses then score about
+    the same, and the reported interval is too narrow. Only a "fitted" height is meant for use."""
     pitch_sd = max(float(pitch_sd), PITCH_SD_FLOOR)
     h0, w0 = water.shape
     ysd = float(np.clip(yaw_sd, 0.5, 15.0))
@@ -634,7 +641,7 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
                                  interpolation=cv2.INTER_NEAREST), np.ones((k, k), np.uint8)) > 0
     rays_f, obs_f, valid_f = masks(FINE_WIDTH, band)
     sc_f = _Scorer(rays_f, terr, obs_f, max(1, round(SHORE_TOL_FRAC * FINE_WIDTH)), S_FINE)
-    obj = _Objective(sc_f, xy_radius + step)
+    obj = _Objective(sc_f, xy_radius + step, 2 * ysd)
     scale = (step / 2, step / 2, max(0.25, ysd / 2))
     refined = []
 
@@ -756,7 +763,7 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     at_edge = max(abs(dx), abs(dy)) >= xy_radius - 1e-6
     if at_edge:
         flags.append(f"camera offset at the edge of the search ({xy_radius:g} m)")
-    if ysd > 0.5 and abs(dyaw) >= 2 * ysd - 1e-6:
+    if ysd > 0.5 and abs(dyaw) >= 2 * ysd - YAW_EDGE:
         flags.append("yaw correction at the edge of the search")
     if H >= H_GRID.max() - 1:
         flags.append("height at the top of the search range")
@@ -798,9 +805,10 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     if far:
         flags.append(f"far shoreline only: a 1 deg pitch error moves the height by {sens:.1f} m "
                      f"({100 * sens / H:.0f}%); the height is not constrained by this view")
+    weak = f_best * iou_best < WEAK_SHORE
     if iou_best < MIN_IOU:
         flags.append(f"poor match (IoU {iou_best:.2f})")
-    elif f_best * iou_best < WEAK_SHORE:
+    elif weak:
         flags.append(f"weak shoreline match (shoreline F x IoU {f_best * iou_best:.2f} over the whole image)")
     if iou_best < MIN_IOU:
         note = "poor match; height not reliable"
@@ -808,6 +816,8 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
         note = "unreliable (camera offset at the edge of the search)"
     elif far:
         note = "far shoreline only; height not constrained"
+    elif weak:
+        note = "weak shoreline match; height not reliable"
     elif constrained == "none":
         note = "not constrained"
     elif constrained != "both":

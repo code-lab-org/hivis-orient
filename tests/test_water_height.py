@@ -213,3 +213,32 @@ def test_far_shoreline_label(monkeypatch):
     monkeypatch.setattr(wh, "FAR_SHORE_M_PER_DEG", -1.0)    # the absolute test alone
     fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
     assert fit.note == "far shoreline only; height not constrained"
+
+
+def test_refinement_stays_within_the_yaw_limit():
+    """A score that keeps rising with the yaw correction is followed to the limit, not past it."""
+    class Rising:
+        def __call__(self, pose, zws, Hs, workers=1):
+            return np.full((len(zws), len(Hs)), 0.5 + 0.005 * pose[2] - 0.001 * abs(pose[0] - 3.0))
+
+    obj = wh._Objective(Rising(), 48.0, 5.0)
+    assert obj((0.0, 0.0, 5.0), [0.0], [8.0])[0] > 0 and obj((0.0, 0.0, 5.1), [0.0], [8.0])[0] == -1.0
+    assert obj((0.0, -49.0, 0.0), [0.0], [8.0])[0] == -1.0
+    for yaw0 in (0.0, 5.0, -5.0):                # also from a start on the limit
+        r = wh._nelder_mead(obj, (0.0, 0.0, yaw0), (4.0, 4.0, 1.25), [0.0], [8.0])
+        assert 4.0 < r["pose"][2] <= 5.0 + 1e-6
+
+
+def test_weak_shoreline_match_is_not_given_as_fitted(monkeypatch):
+    monkeypatch.setattr(wh, "N_CANDIDATES", 1)
+    monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 4))
+    monkeypatch.setattr(wh, "FINE_WIDTH", 100)
+    monkeypatch.setattr(wh, "NM_MAXFEV", 12)
+    monkeypatch.setattr(wh, "WEAK_SHORE", 1.01)              # even a perfect match counts as weak
+    terr = _terrain()
+    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    water, valid = _observed(cam, terr, 8.0)
+    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
+    assert fit.note == "weak shoreline match; height not reliable"
+    assert any(f.startswith("weak shoreline match") for f in fit.flags)
+    assert abs(fit.dyaw) <= 1.0 + 1e-6
