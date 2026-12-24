@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..geometry.camera import Camera, az_el
+from ..parallel import default_workers, pmap
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ PRIOR_WEIGHT = 0.02                # score lost at one PRIOR_SD_M (x 1/2 r^2 / s
 SCORE_TOL = 0.02                   # solutions within this of the best score are acceptable
 ZW_OFFSETS = np.array([-1.0, -0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5])
 GAUGE_GRID = np.linspace(-1.0, 1.0, 5)  # coarse water levels across the gauge tolerance
+RAY_CHUNK = 1024                   # rays scored together (one thread's unit of work)
 GAUGE_DIFF_NOTE = 0.5              # flag a gauge level this far from the lidar water surface (m)
 ZW_RANGE = (-1.0, 1.5)             # water level allowed relative to the DEM's water surface (m)
 RELIEF_RADIUS_M = 3.0              # ground relief around the camera: sensitivity to its position
@@ -345,7 +347,12 @@ class _Scorer:
     ``tol`` pixels of each other: precision and recall) times the IoU of the water, minus a
     soft prior on the camera's distance from the NIMS position; -1 where the camera would
     be underground. The IoU alone is dominated by open water, which many wrong poses match;
-    the shorelines carry the information about height."""
+    the shorelines carry the information about height.
+
+    A pixel that sees water at one water level also does at any higher one (the camera rises
+    with the water), so :func:`predict_water` over all levels reduces to one number per height
+    and pixel: the index of the lowest level (``zws`` ascending) at which it sees water. The
+    masks, their edges and the counts below all follow from that index, exactly."""
 
     def __init__(self, rays: Rays, terr: Terrain, obs: np.ndarray, tol: int, steps: np.ndarray):
         import cv2
@@ -360,25 +367,103 @@ class _Scorer:
         self.n_shore = int(self.b_obs.sum())
         dist = cv2.distanceTransform((~self.b_obs).astype(np.uint8), cv2.DIST_L2, 3)
         self.near_obs = dist <= self.tol
+        self.right = self.dom[:, 1:] & self.dom[:, :-1]      # pixel pairs inside the domain
+        self.down = self.dom[1:, :] & self.dom[:-1, :]
+        # the pixels within tol of each segmented shoreline pixel (h * w: outside the image)
+        o = np.arange(-self.tol, self.tol + 1)
+        y, x = np.nonzero(self.b_obs)
+        yy = y[:, None] + np.repeat(o, len(o))[None, :]
+        xx = x[:, None] + np.tile(o, len(o))[None, :]
+        self.shore_nb = np.where((yy >= 0) & (yy < h) & (xx >= 0) & (xx < w), yy * w + xx, h * w)
+        # rays of similar depression need similar numbers of steps
+        order = np.argsort(-rays.tan_dep, kind="stable")
+        self.chunks = [order[i:i + RAY_CHUNK] for i in range(0, len(order), RAY_CHUNK)]
+        self._plan: tuple = (None, None)
 
-    def __call__(self, pose, zws, Hs, details: bool = False):
-        from scipy.ndimage import maximum_filter
+    def _hits(self, Hs: np.ndarray) -> list:
+        """Where each ray reaches the water plane, per chunk of rays. It depends on the heights
+        only, which stay the same through a search over poses, so the last one is kept."""
+        key, plan = self._plan
+        if key == Hs.tobytes():
+            return plan
+        steps, n_k, plan = self.steps, len(self.steps), []
+        for c in self.chunks:
+            tan_dep = self.rays.tan_dep[c]
+            s_hit = Hs[:, None] / tan_dep[None, :]
+            k_hit = np.searchsorted(steps, s_hit)                               # (nH, n)
+            k1 = np.minimum(k_hit, n_k - 1)
+            k0 = np.maximum(k1 - 1, 0)
+            span = steps[k1] - steps[k0]
+            w = np.clip(np.where(span > 0, (s_hit - steps[k0]) / np.where(span > 0, span, 1.0), 1.0), 0.0, 1.0)
+            n_s = int(k1.max()) + 1                 # steps past the farthest hit are never used
+            row = np.arange(len(c))[None, :] * n_s
+            sub = Rays(self.rays.idx[c], self.rays.az[c], tan_dep, self.rays.shape)
+            plan.append((sub, steps[:n_s], steps[None, :n_s] * tan_dep[:, None], row + k0, row + k1, w,
+                         row + np.maximum(k_hit - 1, 0), k_hit == 0, k_hit >= n_k))
+        self._plan = (Hs.tobytes(), plan)
+        return plan
+
+    def lowest_level(self, pose, zws: np.ndarray, Hs: np.ndarray, workers: int = 1) -> np.ndarray:
+        """Index of the lowest of the ascending ``zws`` at which each pixel sees water, (H, h * w);
+        len(zws) where none does. ``predict_water(...)[z]`` is ``lowest_level(...) <= z``."""
+        h, w = self.rays.shape
+        out = np.full((len(Hs), h * w), len(zws), np.uint8 if len(zws) < 255 else np.int32)
+
+        def one(part):
+            sub, steps, drop, i0, i1, wt, i_block, at_start, beyond = part
+            prof = ray_profiles(sub, self.terr, *pose, steps=steps)
+            flat = prof.ravel()
+            at_hit = (1.0 - wt) * flat[i0] + wt * flat[i1]
+            at_hit[~np.isfinite(at_hit)] = np.inf                               # no DEM: not water
+            reach = np.maximum.accumulate(np.where(np.isfinite(prof), prof + drop, -np.inf), axis=1)
+            block = reach.ravel()[i_block]
+            block[at_start] = -np.inf
+            iz = np.searchsorted(zws, at_hit, side="left")                      # first z >= DEM
+            for j, H in enumerate(Hs):                                          # first z + H > terrain
+                np.maximum(iz[j], np.searchsorted(zws + H, block[j], side="right"), out=iz[j])
+            iz[beyond] = len(zws)
+            out[:, sub.idx] = iz
+
+        pmap(one, self._hits(Hs), workers)
+        return out
+
+    def __call__(self, pose, zws, Hs, details: bool = False, workers: int = 1):
         zws = np.atleast_1d(np.asarray(zws, float))
         Hs = np.atleast_1d(np.asarray(Hs, float))
-        rays, (h, w) = self.rays, self.rays.shape
-        prof = ray_profiles(rays, self.terr, *pose, steps=self.steps)
-        pred = predict_water(prof, self.steps, rays.tan_dep, zws, Hs)          # (Z, H, n)
-        inter = (pred & self.obs).sum(-1)
-        union = (pred | self.obs).sum(-1)
+        if (np.diff(zws) < 0).any():
+            raise ValueError("water levels must be ascending")
+        (h, w), nz, nh = self.rays.shape, len(zws), len(Hs)
+        iz = self.lowest_level(pose, zws, Hs, workers)                          # (H, h * w)
+
+        def upto(v, at=None):
+            """Per height, the number of ``v`` (at the flat positions ``at``) <= each z: (Z, H)."""
+            j = np.repeat(np.arange(nh), v.shape[1]) if at is None else at // (h * w)
+            n = np.bincount(j * (nz + 1) + v.ravel(), minlength=nh * (nz + 1))
+            return n.reshape(nh, nz + 1)[:, :nz].cumsum(1).T
+
+        on = iz[:, self.rays.idx]
+        inter = upto(on[:, self.obs])
+        union = upto(on) + int(self.obs.sum()) - inter
         iou_ = inter / np.maximum(union, 1)
-        img = np.zeros(pred.shape[:2] + (h * w,), bool)
-        img[..., rays.idx] = pred
-        b = _boundary(img.reshape(pred.shape[:2] + (h, w)), self.dom)
-        nb = b.sum((-1, -2))
-        prec = (b & self.near_obs).sum((-1, -2)) / np.maximum(nb, 1)
-        k = 2 * self.tol + 1
-        near_pred = maximum_filter(b, size=(1, 1, k, k))
-        rec = (near_pred & self.b_obs).sum((-1, -2)) / max(self.n_shore, 1)
+        # a pixel is on an edge at the levels where it and its neighbours differ: from the
+        # lowest index among them up to the highest
+        img = iz.reshape(nh, h, w)
+        lo, hi = img.copy(), img.copy()
+        for a, b, ok in ((np.s_[:, :, 1:], np.s_[:, :, :-1], self.right), (np.s_[:, 1:], np.s_[:, :-1], self.down)):
+            for p, q in ((a, b), (b, a)):
+                np.minimum(lo[p], img[q], out=lo[p], where=ok)
+                np.maximum(hi[p], img[q], out=hi[p], where=ok)
+        lo, hi = lo.reshape(nh, h * w), hi.reshape(nh, h * w)
+        edge = np.flatnonzero(lo < hi)
+        el, eh = lo.ravel()[edge], hi.ravel()[edge]
+        nb = upto(el, edge) - upto(eh, edge)
+        near = self.near_obs.ravel()[edge % (h * w)]
+        prec = (upto(el[near], edge[near]) - upto(eh[near], edge[near])) / np.maximum(nb, 1)
+        pad = np.zeros((nh, 1), lo.dtype)                                       # outside: never an edge
+        lo_s = np.concatenate([lo, pad], 1)[:, self.shore_nb]                   # (H, shore, near)
+        hi_s = np.concatenate([hi, pad], 1)[:, self.shore_nb]
+        hit = np.stack([((lo_s <= z) & (z < hi_s)).any(-1).sum(-1) for z in range(nz)])
+        rec = hit / max(self.n_shore, 1)
         f = np.where(prec + rec > 0, 2 * prec * rec / np.maximum(prec + rec, 1e-12), 0.0)
         r2 = (pose[0] ** 2 + pose[1] ** 2) / PRIOR_SD_M ** 2
         sc = f * iou_ - PRIOR_WEIGHT * 0.5 * r2
@@ -400,7 +485,7 @@ class _Objective:
         if abs(pose[0]) > self.bound or abs(pose[1]) > self.bound:
             return -1.0, float(zws[0]), float(Hs[0])
         self.n += 1
-        sc = self.scorer(tuple(pose), zws, Hs)
+        sc = self.scorer(tuple(pose), zws, Hs, workers=default_workers())
         iz, ih = np.unravel_index(int(np.argmax(sc)), sc.shape)
         return float(sc[iz, ih]), float(zws[iz]), float(Hs[ih])
 
@@ -431,15 +516,17 @@ def _yaw_scan(sc: "_Scorer", zws, yaw0: float, ysd: float, xy_radius: float) -> 
     beats every yaw inside it by YAW_FLAG_MARGIN."""
     grid = np.arange(-xy_radius, xy_radius + 1e-6, YAW_SCAN_POS_STEP)
     yaws = np.arange(0.0, 360.0, YAW_SCAN_STEP)
+    offsets = [(dx, dy) for dx in grid for dy in grid]
+    turns = [(y - yaw0 + 180.0) % 360.0 - 180.0 for y in yaws]
+    sc._hits(H_GRID)                                          # shared by the threads
+    peak = iter(pmap(lambda p: float(sc(p, zws, H_GRID).max()), [(*o, d) for d in turns for o in offsets]))
     curve, where = [], []
-    for y in yaws:
-        d = (y - yaw0 + 180.0) % 360.0 - 180.0
+    for _ in yaws:
         best = (-1.0, 0.0, 0.0)
-        for dx in grid:
-            for dy in grid:
-                v = float(sc((dx, dy, d), zws, H_GRID).max())
-                if v > best[0]:
-                    best = (v, float(dx), float(dy))
+        for dx, dy in offsets:
+            v = next(peak)
+            if v > best[0]:
+                best = (v, float(dx), float(dy))
         curve.append(best[0])
         where.append(best[1:])
     curve = np.array(curve)
@@ -512,7 +599,8 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     n_yaw = int(min(9, 2 * np.ceil(ysd) + 1))
     dyaws = np.linspace(-2 * ysd, 2 * ysd, n_yaw)
     poses = np.array([(dx, dy, dyaw) for dyaw in dyaws for dx in grid for dy in grid])
-    C = np.stack([sc_c(tuple(p), zws, H_GRID) for p in poses])  # (P, Z, H)
+    sc_c._hits(H_GRID)                                        # shared by the threads
+    C = np.stack(pmap(lambda p: sc_c(tuple(p), zws, H_GRID), poses))  # (P, Z, H)
     flat = C.reshape(len(poses), -1)
     top = flat.max(1)
     arg = flat.argmax(1)
