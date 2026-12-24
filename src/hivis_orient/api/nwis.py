@@ -1,19 +1,21 @@
 """USGS NWIS water levels at a gauge: the gauge datum and the stage at given times.
 
 The water surface elevation at a time is the gauge height (parameter 00065, feet above the
-gauge datum) plus the datum's elevation (``alt_va``), or a water-level elevation series
+gauge datum) plus the datum's elevation (``altitude``), or a water-level elevation series
 (62615 lake or 63160 stream, feet above NAVD 88) where the site has one. It is returned in
 metres in a requested vertical datum (that of the DEM it is compared with): NGVD 29 datums
 are converted to NAVD 88 with NOAA's VERTCON grid (via PROJ; only coordinates are sent).
 
-The legacy services at waterservices.usgs.gov (``site`` and ``iv``) are used: they need no
-key and are not counted against the api.waterdata.usgs.gov limits the NIMS client shares.
+The USGS water data API (collections ``continuous``, ``monitoring-locations`` and
+``time-series-metadata``) is used; it replaces waterservices.usgs.gov, which shuts down on
+2027-02-22. It shares the host, the optional key and the request spacing of the NIMS client.
+A request that fails is not cached, so the next run asks again.
 """
 from __future__ import annotations
 
-import io
 import logging
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -23,14 +25,14 @@ from .http import Http, JsonCache
 
 log = logging.getLogger(__name__)
 
-NWIS = "https://waterservices.usgs.gov/nwis/"
+WATERDATA = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/"
+PAGE = 50000                                # values per request (the most the service allows)
 FT = 0.3048
 FT_US = 1200 / 3937
 STAGE = "00065"
 ELEVATION_NAVD88 = ("63160", "62615")       # stream / lake water level above NAVD 88 (ft)
 MAX_GAP = pd.Timedelta("35min")             # a stage value further than this from a frame is not used
 MAX_SPAN_DAYS = 370                         # frame times are fetched in ranges of at most this
-                                            # (the service takes ~15 s a request, whatever its span)
 
 
 @dataclass
@@ -49,49 +51,56 @@ class GaugeLevels:
         return int(np.isfinite(self.levels).sum()) if self.levels.size else int(np.isfinite(self.stages_m).sum())
 
 
-def _rdb(text: str) -> pd.DataFrame:
-    lines = [ln for ln in text.splitlines() if ln and not ln.startswith("#")]
-    if len(lines) < 2:
-        return pd.DataFrame()
-    return pd.read_csv(io.StringIO("\n".join([lines[0]] + lines[2:])), sep="\t", dtype=str)
+def _items(collection: str, params: dict, http: Http, settings: Settings) -> list[dict]:
+    """The properties of every matching feature, over all result pages, each with its ``id``."""
+    headers = {"X-Api-Key": settings.waterdata_api_key} if settings.waterdata_api_key else {}
+    url, query = f"{WATERDATA}{collection}/items", {"f": "json", "skipGeometry": "true", **params}
+    out: list[dict] = []
+    while url:
+        d = http.get_json(url, params=query, headers=headers)
+        features = d["features"]
+        out += [{"id": f.get("id"), **f["properties"]} for f in features]
+        # the link to the next page carries the query
+        url = next((x["href"] for x in d.get("links", []) if x.get("rel") == "next"), None) if features else None
+        query = None
+    return out
 
 
-def site_info(site: str, http: Http, cache: JsonCache) -> dict:
-    """The NWIS site record (``alt_va``, ``alt_acy_va``, ``alt_datum_cd``, ...), or {}."""
+def site_info(site: str, http: Http, cache: JsonCache, settings: Settings) -> dict:
+    """The gauge's record (``altitude`` and ``altitude_accuracy`` in feet, ``vertical_datum``,
+    ...), or {} for an unknown site."""
     def fetch():
-        try:
-            r = http.get(NWIS + "site/", params={"format": "rdb", "sites": site, "siteOutput": "expanded"})
-        except Exception as e:  # noqa: BLE001 - unknown site ids return 404
-            log.info("NWIS site %s: %s", site, e)
-            return {}
-        t = _rdb(r.text)
-        return {} if t.empty else {k: (None if pd.isna(v) else v) for k, v in t.iloc[0].items()}
-    return cache.get_or_fetch(f"nwis-site:{site}", fetch, max_age_s=30 * 86400)
+        got = _items("monitoring-locations", {"id": f"USGS-{site}"}, http, settings)
+        return got[0] if got else {}
+    return cache.get_or_fetch(f"usgs-site:{site}", fetch, max_age_s=30 * 86400)
 
 
-def _iv(site: str, start: pd.Timestamp, end: pd.Timestamp, http: Http, cache: JsonCache) -> dict:
-    """{parameter: [(UTC ISO time, value, qualifiers), ...]} from the instantaneous values."""
-    params = {"format": "json", "sites": site, "parameterCd": ",".join((STAGE, *ELEVATION_NAVD88)),
-              "startDT": start.strftime("%Y-%m-%dT%H:%MZ"), "endDT": end.strftime("%Y-%m-%dT%H:%MZ")}
+def _iv(site: str, start: pd.Timestamp, end: pd.Timestamp, http: Http, cache: JsonCache,
+        settings: Settings) -> dict:
+    """{parameter: [(UTC ISO time, value, qualifiers), ...]} from the continuous values. Where a
+    parameter has several series (a backup sensor), the one USGS marks as primary is used."""
+    codes = ",".join((STAGE, *ELEVATION_NAVD88))
+    time = f"{start:%Y-%m-%dT%H:%M:%SZ}/{end:%Y-%m-%dT%H:%M:%SZ}"
+    where = {"monitoring_location_id": f"USGS-{site}", "parameter_code": codes}
 
     def fetch():
-        try:
-            d = http.get_json(NWIS + "iv/", params=params)
-        except Exception as e:  # noqa: BLE001
-            log.info("NWIS iv %s: %s", site, e)
-            return {}
-        out: dict[str, list] = {}
-        for ts in d.get("value", {}).get("timeSeries", []):
-            code = ts["variable"]["variableCode"][0]["value"]
-            nodata = ts["variable"].get("noDataValue")
-            for block in ts.get("values", []):
-                vals = [(pd.Timestamp(v["dateTime"]).tz_convert("UTC").isoformat(), float(v["value"]),
-                         ",".join(v.get("qualifiers", []))) for v in block.get("value", [])
-                        if v.get("value") not in (None, "") and float(v["value"]) != nodata]
-                if vals and code not in out:          # the first series with data, per parameter
-                    out[code] = vals
-        return out
-    return cache.get_or_fetch(f"nwis-iv:{params}", fetch)
+        found: dict[str, dict[str, list]] = {}                    # parameter -> series -> values
+        fields = "time,value,qualifier,approval_status,parameter_code,time_series_id"
+        for v in _items("continuous", where | {"time": time, "limit": PAGE, "properties": fields}, http, settings):
+            if v["value"] in (None, ""):                          # e.g. an equipment fault
+                continue
+            notes = [v.get("approval_status"), *(v.get("qualifier") or [])]
+            found.setdefault(v["parameter_code"], {}).setdefault(v["time_series_id"], []).append(
+                (pd.Timestamp(v["time"]).tz_convert("UTC").isoformat(), float(v["value"]),
+                 ",".join(n for n in notes if n)))
+        primary: set[str] = set()
+        if any(len(series) > 1 for series in found.values()):
+            primary = {m["id"] for m in _items("time-series-metadata", where, http, settings)
+                       if m.get("primary") == "Primary"}
+        # the primary series, else (none marked, or it has no values here) the one with most values
+        return {code: series[max(series, key=lambda i: (i in primary, len(series[i])))]
+                for code, series in found.items()}
+    return cache.get_or_fetch(f"usgs-iv:{site}:{codes}:{time}", fetch)
 
 
 def _nearest(series: list, times: pd.DatetimeIndex) -> tuple[np.ndarray, list[str]]:
@@ -136,7 +145,7 @@ def gauge_levels(site: str, times, target_datum: str, lat: float, lon: float,
                  settings: Settings | None = None, http: Http | None = None) -> GaugeLevels:
     """Water surface elevations (m, in ``target_datum``) at a gauge at the given times."""
     settings = settings or Settings()
-    http = http or Http(default_interval=1.0)
+    http = http or Http(min_interval={urlparse(WATERDATA).netloc: settings.nims_interval * settings.throttle_scale})
     cache = JsonCache(settings.cache_dir / "nwis")
     times = pd.DatetimeIndex(pd.to_datetime(list(times), utc=True))
     out = GaugeLevels(site, None, levels=np.full(len(times), np.nan), stages_m=np.full(len(times), np.nan))
@@ -144,9 +153,14 @@ def gauge_levels(site: str, times, target_datum: str, lat: float, lon: float,
         out.datum_note = "no NWIS site"
         return out
     series: dict[str, list] = {}
-    for a, b in _ranges(times):
-        for code, vals in _iv(site, a, b, http, cache).items():
-            series.setdefault(code, []).extend(vals)
+    try:
+        for a, b in _ranges(times):
+            for code, vals in _iv(site, a, b, http, cache, settings).items():
+                series.setdefault(code, []).extend(vals)
+    except Exception as e:  # noqa: BLE001 - the height fit can do without a gauge
+        log.warning("gauge %s: water level request failed: %s", site, e)
+        out.datum_note = "gauge water level request failed (not cached; run again to retry)"
+        return out
     if STAGE in series:
         stage_ft, q = _nearest(series[STAGE], times)
         out.stages_m, out.qualifiers = stage_ft * FT, q
@@ -162,25 +176,30 @@ def gauge_levels(site: str, times, target_datum: str, lat: float, lon: float,
                     out.datum_note, out.qualifiers = note or f"parameter {code} (above NAVD 88)", q
                     out.datum_accuracy_m = 0.0
                     return out
-    info = site_info(site, http, cache)
     if not np.isfinite(out.stages_m).any():
         out.datum_note = "no gauge height at the frame times"
         return out
     try:
-        alt = float(info.get("alt_va"))
+        info = site_info(site, http, cache, settings)
+    except Exception as e:  # noqa: BLE001
+        log.warning("gauge %s: site request failed: %s", site, e)
+        out.datum_note = "gauge datum request failed (not cached; run again to retry)"
+        return out
+    try:
+        alt = float(info.get("altitude"))
     except (TypeError, ValueError):
         out.datum_note = "gauge datum elevation not published"
         return out
-    shift, note = datum_shift_to(info.get("alt_datum_cd"), target_datum, lat, lon)
+    shift, note = datum_shift_to(info.get("vertical_datum"), target_datum, lat, lon)
     if shift is None:
         out.datum_note = note
         return out
-    # alt_va is in feet (US survey feet for NGVD 29; the difference is below 1 mm here)
-    datum_m = alt * (FT_US if (info.get("alt_datum_cd") or "").upper() == "NGVD29" else FT) + shift
+    # the altitude is in feet (US survey feet for NGVD 29; the difference is below 1 mm here)
+    datum_m = alt * (FT_US if (info.get("vertical_datum") or "").upper() == "NGVD29" else FT) + shift
     out.levels, out.datum, out.source = datum_m + out.stages_m, target_datum, f"{STAGE} + gauge datum"
-    out.datum_note = note or f"gauge datum {alt:g} ft {info.get('alt_datum_cd')}"
+    out.datum_note = note or f"gauge datum {alt:g} ft {info.get('vertical_datum')}"
     try:
-        out.datum_accuracy_m = float(info.get("alt_acy_va")) * FT
+        out.datum_accuracy_m = float(info.get("altitude_accuracy")) * FT
     except (TypeError, ValueError):
         out.datum_accuracy_m = np.nan
     return out
