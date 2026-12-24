@@ -14,18 +14,10 @@ def test_shared_workers(monkeypatch, cpus, processes, threads):
 @pytest.mark.parametrize("argv,scan", [([], False), (["--yaw-check"], True), (["--no-yaw-check"], False)])
 def test_height_tool_options(monkeypatch, tmp_path, argv, scan):
     jobs = []
-
-    class Pool:
-        def __init__(self, **kw): pass
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-        def submit(self, fn, job): jobs.append(job)
-
     monkeypatch.setenv("HIVIS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("HIVIS_OUTPUT_DIR", str(tmp_path / "outputs"))
     monkeypatch.setattr(parallel.os, "cpu_count", lambda: 16)
-    monkeypatch.setattr(height, "ProcessPoolExecutor", Pool)
-    monkeypatch.setattr(height, "as_completed", lambda futs: [])
+    monkeypatch.setattr(height, "run_cameras", lambda analyze, js, *a, **kw: jobs.extend(js))
     height.main(["CAM", "--out", str(tmp_path / "out"), "--tatc-table", "", "--workers", "4", *argv])
     (job,) = jobs
     assert job[0] == "CAM" and job[1].cpu_workers == 2 and job[-1] is scan

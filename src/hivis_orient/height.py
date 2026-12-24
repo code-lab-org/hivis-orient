@@ -24,7 +24,6 @@ import argparse
 import json
 import logging
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 
@@ -34,13 +33,13 @@ import pandas as pd
 from .config import DEM_NEAR_SIZE, Settings
 from .datum import (AS_PUBLISHED, EGM2008, KEPT_AS_GIVEN, datum_zero_above_egm2008, local_datum,
                     table_vertical_datum)
+from .finished import finished_epochs, load_scene, run_cameras
 from .parallel import shared_workers
 
 log = logging.getLogger(__name__)
 
 FINE_RADIUS_M, FINE_SIZE = 400.0, 800        # 1 m
 NEAR_RADIUS_M = 3000.0                       # at DEM_NEAR_SIZE: 6 m
-N_GROUPS, PER_GROUP = 3, 8
 # the TAT-C HIVIS catalog (sibling repository), whose ground elevations heights are given against
 TATC_TABLE = Path(__file__).resolve().parents[3] / "tatc" / "src" / "tatc" / "resources" / "systems" / "tables" / "hivis.csv"
 
@@ -102,44 +101,6 @@ def tatc_record(cam_id: str, cam: dict, fit, terr, catalog: dict, table_datum: s
             rec["flag"] = ("camera below the catalog ground at the gauge position (the gauge may stand "
                            "on higher ground than the camera); TAT-C needs a positive height")
     return rec
-
-
-def _epoch_dirs(cam_id: str, source: Path, fallback: Path | None) -> list[Path]:
-    for root in (source, fallback):
-        if root is None:
-            continue
-        st = root / cam_id / "_status.json"
-        if root == source and st.exists() and json.loads(st.read_text()).get("status") != "ok":
-            continue
-        dirs = sorted(d for d in (root / cam_id).glob("epoch*") if (d / "orientation.json").exists())
-        if dirs:
-            return dirs
-    return []
-
-
-def _frames(settings: Settings, cam_id: str, days: list[str]) -> pd.DataFrame:
-    from .api.http import Http
-    from .api.nims import image_url
-    from .api.s3 import download_many
-    man = pd.read_parquet(settings.data_dir / "manifests" / f"{cam_id}.parquet")
-    man = man[man["date_local"].astype(str).isin(days) & (man["day_type"] == "clear")]
-    man = man[man["sun_el"] >= 0.6 * man.groupby("date_local")["sun_el"].transform("max")]
-    if man.empty:
-        return man
-    out = []
-    ds = sorted(man["date_local"].unique())
-    for chunk in np.array_split(np.array(ds, dtype=object), min(N_GROUPS, len(ds))):
-        sub = man[man["date_local"].isin(list(chunk))]
-        out.append(sub.iloc[np.linspace(0, len(sub) - 1, min(PER_GROUP, len(sub))).astype(int)])
-    sel = pd.concat(out).copy()
-    dest = settings.cache_dir / "height_frames" / cam_id
-    sel["path"] = [str(dest / f) for f in sel["filename"]]
-    errs = download_many(Http(default_interval=settings.min_interval_s3),
-                         [(image_url(r.camId, r.filename, r.variant), Path(r.path)) for r in sel.itertuples()],
-                         workers=4, progress=False)
-    if errs:
-        log.warning("%s: %d frames failed to download", cam_id, len(errs))
-    return sel[[Path(p).exists() for p in sel["path"]]]
 
 
 def _terrain(lat: float, lon: float, settings: Settings):
@@ -204,71 +165,42 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
             catalog: dict | None = None, table_datum: str = AS_PUBLISHED, use_gauge: bool = True,
             yaw_check: bool = False) -> list[dict]:
     from .evidence.water_height import fit_height
-    from .geometry.camera import Camera
-    from .ingest.cache import read_rgb, to_gray
-    from .pipeline import _median_images
-    from .preprocess.masks import overlay_mask
-    from .preprocess.segment import segment_sky_water
-    from .reviews import azimuth as reviewed_azimuth
-    from .reviews import lookup as reviewed
 
     rows = []
-    for ed in _epoch_dirs(cam_id, source, fallback):
+    for ep in finished_epochs(cam_id, source, fallback):
         t0 = time.time()
-        o = json.loads((ed / "orientation.json").read_text())
-        est, cm = o.get("estimate") or {}, o.get("camera_model")
-        row = {"camId": cam_id, "epoch": ed.name, "source": str(ed.parent.parent.name),
-               "confidence": est.get("confidence")}
-        odir = out / cam_id / ed.name
+        est, camera = ep.estimate, ep.camera
+        row = {"camId": cam_id, "epoch": ep.name, "source": ep.source, "confidence": est.get("confidence")}
+        odir = out / cam_id / ep.name
         odir.mkdir(parents=True, exist_ok=True)
         try:
-            if not cm:
-                raise RuntimeError("no camera model")
-            cam = Camera(**{k: cm[k] for k in ("yaw", "pitch", "roll", "f", "width", "height", "k1")})
-            yaw_sd = float(est.get("azimuth_sd_deg") or 5.0)
-            lat, lon = float(o["camera"]["lat"]), float(o["camera"]["lng"])
-            review = reviewed(cam_id, ed.name)
-            if reviewed_azimuth(review) is not None:              # a person's correction wins
-                cam = replace(cam, yaw=reviewed_azimuth(review))
-                yaw_sd = review["azimuth_tol_deg"] / 2
-            if review and review["lat"] is not None and review["lng"] is not None:
-                lat, lon = review["lat"], review["lng"]
-            frames = _frames(settings, cam_id, o["epoch"]["days"])
-            if len(frames) < 3:
-                raise RuntimeError(f"only {len(frames)} clear frames available")
-            meds = _median_images(frames, N_GROUPS, PER_GROUP)
-            meds = [m for m in meds if m.shape[1] == cam.width and m.shape[0] == cam.height]
-            if not meds:
-                raise RuntimeError("frames do not match the camera model's size")
-            sky, water, seg = segment_sky_water(meds)
-            grays = [to_gray(im) for im in (read_rgb(p) for p in frames["path"]) if im is not None
-                     and im.shape[:2] == (cam.height, cam.width)]
-            ov = overlay_mask(np.stack(grays), settings.cpu_workers) if len(grays) >= 3 else np.zeros_like(water)
-            terr = _terrain(lat, lon, settings)
-            gauge = _gauge_level(o["camera"], frames, settings) if use_gauge else {"used": False,
-                                                                                   "reason": "not requested"}
-            fit = fit_height(cam, water, ~ov, terr, yaw_sd=yaw_sd,
+            sc = load_scene(ep, settings)
+            cam, review = sc.cam, sc.review
+            terr = _terrain(sc.lat, sc.lon, settings)
+            gauge = (_gauge_level(camera, sc.frames, settings) if use_gauge
+                     else {"used": False, "reason": "not requested"})
+            fit = fit_height(cam, sc.water, ~sc.overlay, terr, yaw_sd=sc.yaw_sd,
                              pitch_sd=max(0.2, float(est.get("elevation_sd_deg") or 1.0)),
                              water_level=gauge.get("level_tol"), yaw_check=yaw_check,
                              workers=settings.cpu_workers)
             if review:
                 fit.flags.append(f"review ({review.get('source')}): "
-                                 + (f"azimuth {reviewed_azimuth(review):g} +- {review['azimuth_tol_deg']:g} deg"
-                                    if reviewed_azimuth(review) is not None else "pipeline azimuth kept")
-                                 + (", position reviewed" if review["lat"] is not None else ""))
+                                 + (f"azimuth {cam.yaw:g} +- {review['azimuth_tol_deg']:g} deg"
+                                    if sc.azimuth_reviewed else "pipeline azimuth kept")
+                                 + (", position reviewed" if sc.position_reviewed else ""))
             if gauge.get("flag") and fit.available:
                 fit.flags.append(gauge["flag"])
             res = fit.to_dict() | {"gauge": {k: v for k, v in gauge.items() if k != "level_tol"},
-                                   "review": review, "segmentation": seg, "n_frames": int(len(frames)),
+                                   "review": review, "segmentation": sc.segmentation, "n_frames": int(len(sc.frames)),
                                    "dem_blockiness": round(_dem_blockiness(terr.dems[0]), 3),
-                                   "camera": o["camera"], "estimate": est, "camera_model": cm}
+                                   "camera": camera, "estimate": est, "camera_model": ep.camera_model}
             if res["dem_blockiness"] > 0.3:
                 res["flags"].append("DEM near the camera looks resampled from coarse data, not 1 m lidar")
-            res["vertical_datum"] = vertical_datum(o["camera"].get("stateAbrv"))
-            res["tatc"] = tatc_record(cam_id, o["camera"], fit, terr, catalog or {}, table_datum)
+            res["vertical_datum"] = vertical_datum(camera.get("stateAbrv"))
+            res["tatc"] = tatc_record(cam_id, camera, fit, terr, catalog or {}, table_datum)
             (odir / "height.json").write_text(json.dumps(res, indent=2, default=float))
             if fit.available:
-                _figure(meds[0], fit, terr, cam, lat, lon, f"{cam_id} {ed.name}", odir / "height_fit.png")
+                _figure(sc.medians[0], fit, terr, cam, sc.lat, sc.lon, f"{cam_id} {ep.name}", odir / "height_fit.png")
             row |= {k: res[k] for k in ("available", "note")}
             row |= {"tatc_ground": res["tatc"]["ground"], "tatc_height": res["tatc"].get("height"),
                     "tatc_height_lo": (res["tatc"].get("height_interval") or [None, None])[0],
@@ -299,7 +231,7 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
                     "yaw_check_prefers_other": (res.get("yaw_check") or {}).get("prefers_other"),
                     "flags": " | ".join(res["flags"])}
         except Exception as e:  # noqa: BLE001 - report and continue with the next epoch
-            log.exception("%s %s failed", cam_id, ed.name)
+            log.exception("%s %s failed", cam_id, ep.name)
             row |= {"available": False, "note": f"error: {e}"}
         row["seconds"] = round(time.time() - t0, 1)
         rows.append(row)
@@ -377,33 +309,14 @@ def _figure(img, fit, terr, cam, lat, lon, title, path):
     plt.close(fig)
 
 
-def update_summary(path: Path, rows: list[dict]) -> None:
-    """Put the rows of the cameras just run into the summary, in place of any earlier rows of
-    those cameras. The rows of all other cameras are kept as they are in the file."""
-    if not rows:
-        return
-    new = pd.DataFrame(rows)
-    if path.exists():
-        old = pd.read_csv(path, dtype=str, keep_default_na=False)      # text: written back unchanged
-        old = old[~old["camId"].isin(new["camId"])]
-        if len(old):
-            new = pd.concat([old, new.astype(object)], ignore_index=True)
-    new.to_csv(path, index=False)
-
-
-def _init(threads: int):
-    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    try:
-        import cv2
-        cv2.setNumThreads(threads)
-        import torch
-        torch.set_num_threads(threads)
-    except ImportError:
-        pass
-
-
-def _run(args_tuple):
-    return analyze(*args_tuple)
+def _line(r: dict) -> str:
+    return (f"{r['camId']} {r.get('epoch', '')}: "
+            f"tatc height {r.get('tatc_height')} [{r.get('tatc_height_lo')}, {r.get('tatc_height_hi')}] "
+            f"(ground {r.get('tatc_ground')}), above fitted ground {r.get('height_above_ground_m')}, "
+            f"above water {r.get('height_above_water_m')} "
+            f"IoU={r.get('iou')} water from {r.get('water_source')} "
+            f"(gauge {r.get('gauge_level_m')} +- {r.get('gauge_tol_m')}, vs lidar {r.get('gauge_vs_dem_m')}) "
+            f"{r.get('note')} ({r.get('seconds')} s)")
 
 
 def main(argv=None) -> None:
@@ -436,22 +349,8 @@ def main(argv=None) -> None:
         print(f"TAT-C table not found ({a.tatc_table}); heights use the 1 m DEM at the NIMS positions")
     jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out, catalog, table_datum,
              not a.no_gauge, a.yaw_check) for c in cams]
-    with ProcessPoolExecutor(max_workers=a.workers, initializer=_init, initargs=(4,)) as ex:
-        futs = {ex.submit(_run, j): j[0] for j in jobs}
-        for k, f in enumerate(as_completed(futs), 1):
-            try:
-                got = f.result()
-            except Exception as e:  # noqa: BLE001
-                got = [{"camId": futs[f], "available": False, "note": f"error: {e}"}]
-            for r in got:
-                print(f"[{k}/{len(jobs)}] {r['camId']} {r.get('epoch', '')}: "
-                      f"tatc height {r.get('tatc_height')} [{r.get('tatc_height_lo')}, {r.get('tatc_height_hi')}] "
-                      f"(ground {r.get('tatc_ground')}), above fitted ground {r.get('height_above_ground_m')}, "
-                      f"above water {r.get('height_above_water_m')} "
-                      f"IoU={r.get('iou')} water from {r.get('water_source')} "
-                      f"(gauge {r.get('gauge_level_m')} +- {r.get('gauge_tol_m')}, vs lidar {r.get('gauge_vs_dem_m')}) "
-                      f"{r.get('note')} ({r.get('seconds')} s)", flush=True)
-            update_summary(out / "height_summary.csv", got)
+    run_cameras(analyze, jobs, a.workers, out / "height_summary.csv", _line,
+                failed=lambda e: {"available": False, "note": f"error: {e}"})
 
 
 if __name__ == "__main__":

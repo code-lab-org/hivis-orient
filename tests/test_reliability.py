@@ -8,6 +8,7 @@ from hivis_orient.evidence.base import Evidence, GeometryPrior
 from hivis_orient.evidence.gravity import truncate_pitch
 from hivis_orient.evidence.illumination_stats import profile_rss
 from hivis_orient.evidence.metadata_prior import Directive, directive_ll, reliability_kind
+from hivis_orient.evidence.pitch_bounds import yaw_free_bounds
 from hivis_orient.evidence.shadow_vp import yaw_loglik
 from hivis_orient.fusion.calibrate import CalibResult
 from hivis_orient.fusion.posterior import fuse, sense_margin
@@ -15,7 +16,6 @@ from hivis_orient.fusion.reliability import (CurveParams, DirectiveParams, Geome
                                              aspect_class, context_bin)
 from hivis_orient.geometry.camera import Camera
 from hivis_orient.geometry.circular import angdiff, vonmises_ll, yaw_grid
-from hivis_orient.horizon_check import yaw_free_bounds
 
 GRID = yaw_grid(1.0)
 PRIOR = GeometryPrior(-10, 5, 0, 2, 75, 15, "geocalib")
