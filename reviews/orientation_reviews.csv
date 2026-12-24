@@ -1,4 +1,32 @@
-camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note
-ID_Portneuf_River_at_Pocatello,,67.5,22.5,,,manual review of the image and the 1 m DEM,2026-12-23,"ENE across the channel from the west levee; the pipeline's 244 deg is the 180 deg flip; the water/DEM shoreline match peaks at 60-80 deg"
-MI_Detroit_River_at_Fort_Wayne_at_Detroit,,86,5,,,image check (landmark and sun),2026-12-23,"confirms the pipeline (class A): the Ambassador Bridge (bearing 46 deg from the gauge) is at the left edge of the 81 deg view; sun glitter at frame centre at 10:45 EDT on 2026-07-12 (sun az 106 deg). The description's 'looking north' is wrong: the view is east across the river toward Windsor"
-NE_Platte_River_at_North_Bend,,243,5,,,image check (sun in frame),2026-12-23,"confirms the pipeline (class A): the sun (az 238 deg, el 20 deg) is just left of frame centre at 16:15 CST on 2026-02-27; the view is upstream along the river (WSW), not north as the description says"
+camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note,flag
+ID_Portneuf_River_at_Pocatello,,67.5,22.5,,,manual review of the image and the 1 m DEM,2026-12-23,"ENE across the channel from the west levee; the pipeline's 244 deg is the 180 deg flip; the water/DEM shoreline match peaks at 60-80 deg",
+MI_Detroit_River_at_Fort_Wayne_at_Detroit,,86,5,,,image check (landmark and sun),2026-12-23,"confirms the pipeline (class A): the Ambassador Bridge (bearing 46 deg from the gauge) is at the left edge of the 81 deg view; sun glitter at frame centre at 10:45 EDT on 2026-07-12 (sun az 106 deg). The description's 'looking north' is wrong: the view is east across the river toward Windsor",
+NE_Platte_River_at_North_Bend,,243,5,,,image check (sun in frame),2026-12-23,"confirms the pipeline (class A): the sun (az 238 deg, el 20 deg) is just left of frame centre at 16:15 CST on 2026-02-27; the view is upstream along the river (WSW), not north as the description says",
+AK_Anchor_River_at_Anchor_Point,,190.6,5,59.772374,-151.836427,visual review (review page),2026-12-23,,ok
+AK_Anchor_R_at_Anchor_Point_Downstream_of_Bridge_910,,224.4,22.5,59.771977,-151.836666,visual review (review page),2026-12-23,,wrong
+AK_Anchor_River_near_Anchor_Point,epoch0,183.6,22.5,59.746932,-151.754183,visual review (review page),2026-12-23,,wrong
+AK_Anchor_River_near_Anchor_Point,epoch1,,,59.746944,-151.754268,visual review (review page),2026-12-23,,unsure
+AK_Approach_to_Mendenhall_River_at_Melvin_Park_near_Auke_Bay,,322.2,22.5,58.392207,-134.583625,visual review (review page),2026-12-23,,unsure
+AK_Copper_River_Delta_at_Bridge_1187_near_Cordova,,60,22.5,60.445076,-145.079184,visual review (review page),2026-12-23,,wrong
+AK_Glacier_Creek_at_Alyeska_Highway_at_Girdwood,,194,22.5,,,visual review (review page),2026-12-23,,ok
+AK_Glacier_Creek_at_Alyeska_Highway_at_Girdwood_Approach,,32.7,22.5,60.961732,-149.131379,visual review (review page),2026-12-23,,wrong
+AK_Golovin_C1,,91.5,5,,,visual review (review page),2026-12-23,,ok
+AK_Golovin_C2,,131.9,5,,,visual review (review page),2026-12-23,,ok
+AK_Kahiltna_Glacier_from_the_southeast_ridge_of_Mount_Foraker,,102.1,5,,,visual review (review page),2026-12-23,,ok
+AK_Kashwitna_River_near_Willow,,299,22.5,61.923759,-150.070914,visual review (review page),2026-12-23,,wrong
+AZ_BRIGHT_ANGEL_CR_1_BLW_RIBBON_FALLS_TR_IN_GCNP_US,,188.3,5,,,visual review (review page),2026-12-23,,ok
+AZ_Bright_Angel_Cr_Blw_Cottonwood_Campgd_in_Gcnp,,42.2,22.5,36.169350,-112.042522,visual review (review page),2026-12-23,,unsure
+AZ_Colorado_River_at_Lees_Ferry,,292.4,5,,,visual review (review page),2026-12-23,,ok
+AZ_Nogales_Wash_at_Nogales,,219.3,22.5,,,visual review (review page),2026-12-23,,wrong
+AZ_Colorado_River_at_Lees_Ferry_Upstream,,57.9,22.5,,,visual review (review page),2026-12-23,,wrong
+TX_Clear_Fk_Trinity_Rv_at_Ft_Worth,,44.4,22.5,32.732055,-97.358882,visual review (review page),2026-12-23,,wrong
+MI_Manistee_River_near_Mesick,,306.9,22.5,44.363320,-85.820260,visual review (review page),2026-12-23,,wrong
+MI_Kalamazoo_River_at_New_Richmond,,117.2,22.5,42.651419,-86.106752,visual review (review page),2026-12-23,,
+MI_KALAMAZOO_RIVER_NEAR_ALLEGAN,,,,42.482375,-85.798458,visual review (review page),2026-12-23,,
+MI_Kalamazoo_River_at_Marshall,,,,42.264766,-84.963986,visual review (review page),2026-12-23,,
+TX_Peach_Ck_at_Sh_6_nr_Millican,,74,22.5,,,visual review (review page),2026-12-23,,wrong
+TX_Turtle_Ck_at_Dallas,,258,22.5,,,visual review (review page),2026-12-23,,ok
+TX_Pond_Ck_at_Sh_53_nr_Rosebud,,110.2,22.5,,,visual review (review page),2026-12-23,,unsure
+TX_Clear_Fk_Trinity_Rv_nr_Benbrook,,53.2,22.5,,,visual review (review page),2026-12-23,,wrong
+MI_Manistee_River_near_Grayling,,135.4,5,44.693043,-84.847417,visual review (review page),2026-12-23,,ok
+MI_Manistee_River_near_Grayling_Fish_Camera,,103,5,44.693055,-84.847434,visual review (review page),2026-12-23,,ok

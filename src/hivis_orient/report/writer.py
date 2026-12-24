@@ -42,11 +42,10 @@ def write_json(path: Path, data: dict) -> Path:
 def _reviewed(cam_id: str, epoch) -> float | None:
     """Reviewed azimuth (reviews/orientation_reviews.csv), for validation only."""
     try:
-        from ..reviews import lookup
-        r = lookup(cam_id, epoch)
+        from ..reviews import azimuth, lookup
+        return azimuth(lookup(cam_id, epoch))
     except Exception:  # noqa: BLE001 - a broken review file must not stop the summary
         return None
-    return None if r is None else r["azimuth_deg"]
 
 
 def summary_rows(output_dir: Path) -> pd.DataFrame:
