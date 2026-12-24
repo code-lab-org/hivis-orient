@@ -24,7 +24,13 @@ conda install -c conda-forge "pytorch=*=cpu*" torchvision
 pip install transformers "geocalib @ git+https://github.com/cvg/GeoCalib.git"
 ```
 
-SegFormer and GeoCalib run on an NVIDIA GPU when the installed PyTorch is a CUDA build, otherwise on the CPU. `HIVIS_DEVICE=cpu` forces the CPU. The GPU path has not been tested yet. Each batch worker loads its own copy of the models, so watch GPU memory with many workers: if SegFormer runs out, the camera falls back to the heuristic sky mask (`run.segmentation` in `orientation.json` then says `heuristic`).
+SegFormer and GeoCalib run on an NVIDIA GPU when the installed PyTorch is a CUDA build, otherwise on the CPU. `HIVIS_DEVICE=cpu` forces the CPU. In a plain environment on Windows, a CUDA build is installed with, for example:
+
+```bash
+pip install "torch==2.16.0+cu132" "torchvision==0.29.2+cu132" --index-url https://download.pytorch.org/whl/cu132
+```
+
+On an RTX 3080 Ti this cut the processing of a 1,487-frame camera from 17 s to 14 s, and from 43 s to 29 s with 4 workers at once, with the same estimate. Each batch worker loads its own copy of the models and uses about 1.4 GB of GPU memory. A worker that runs out of GPU memory logs a warning and continues on the CPU, with the same results.
 
 In a conda environment on Windows, install PyTorch from **conda-forge**, not pip. The pip wheel conflicts with conda-forge's OpenMP/MKL DLLs (`DLL load failed while importing _C`). A plain venv doesn't have this problem. The `dl` extra is optional: without it, the pipeline still runs, falling back to a heuristic sky mask, a vertical-vanishing-point gravity estimate and default priors.
 

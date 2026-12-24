@@ -1,11 +1,16 @@
 """Thread-pool map for the per-frame image work, and the device the deep models run on."""
 from __future__ import annotations
 
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable
 
 import cv2
+
+log = logging.getLogger(__name__)
+
+_cpu_only = False      # set once the GPU has run out of memory in this process
 
 
 def default_workers() -> int:
@@ -34,7 +39,26 @@ def pmap(fn: Callable, items: Iterable, workers: int | None = None) -> list:
 
 def torch_device() -> str:
     """'cuda' when PyTorch can use a GPU, else 'cpu'. ``HIVIS_DEVICE=cpu`` forces the CPU."""
-    import torch
-    if os.environ.get("HIVIS_DEVICE", "").strip().lower() == "cpu":
+    if _cpu_only or os.environ.get("HIVIS_DEVICE", "").strip().lower() == "cpu":
         return "cpu"
+    import torch
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def on_device(fn: Callable[[str], object]):
+    """``fn(device)`` on :func:`torch_device`. If the GPU runs out of memory, ``fn`` is repeated on
+    the CPU, and this process stays on the CPU: the callers' own fallbacks (a heuristic sky
+    mask, default geometry) would change the results, the CPU only takes longer."""
+    global _cpu_only
+    device = torch_device()
+    try:
+        return fn(device)
+    except RuntimeError as e:          # torch.OutOfMemoryError, or a CUDA library's own error
+        if device == "cpu" or "out of memory" not in str(e).lower():
+            raise
+        log.warning("GPU out of memory; running the models on the CPU from now on (fewer --workers may help)")
+    _cpu_only = True
+    out = fn("cpu")
+    import torch
+    torch.cuda.empty_cache()
+    return out

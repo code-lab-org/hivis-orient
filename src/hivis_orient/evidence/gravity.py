@@ -28,7 +28,7 @@ import numpy as np
 
 from ..fusion.reliability import aspect_class, for_settings
 from ..geometry.camera import focal_from_hfov, gravity_from_vertical_vp, hfov_from_focal, vp_sin_error
-from ..parallel import torch_device
+from ..parallel import on_device
 from ..preprocess.masks import resize_mask
 from .base import Context, Evidence, GeometryPrior
 
@@ -46,8 +46,8 @@ def _import_geocalib():
 
 
 @lru_cache(maxsize=1)
-def _geocalib():
-    return _import_geocalib().GeoCalib().to(torch_device())
+def _geocalib(device: str):
+    return _import_geocalib().GeoCalib().to(device)
 
 
 @lru_cache(maxsize=1)
@@ -63,11 +63,15 @@ def geocalib_available() -> bool:
 
 def run_geocalib(rgb: np.ndarray) -> dict:
     """Returns pitch/roll (this package's convention), hfov and their 1-sigma, in degrees."""
+    return on_device(lambda device: _run_geocalib(rgb, device))
+
+
+def _run_geocalib(rgb: np.ndarray, device: str) -> dict:
     import torch
-    model = _geocalib()
+    model = _geocalib(device)
     img = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
     with torch.no_grad():
-        res = model.calibrate(img.to(torch_device()))
+        res = model.calibrate(img.to(device))
     cam, grav = res["camera"], res["gravity"]
     roll, pitch = [float(np.degrees(v)) for v in grav.rp.reshape(-1, 2)[0].tolist()]
     f = float(cam.f.reshape(-1)[0]) if cam.f.numel() == 1 else float(cam.f.reshape(-1)[0])
