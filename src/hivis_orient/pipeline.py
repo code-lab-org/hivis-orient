@@ -30,6 +30,7 @@ from .ingest.epochs import detect_epochs
 from .ingest.sampler import append_to_manifest, fetch_camera, summarize_manifest, targeted_frames
 from .parallel import pmap
 from .preprocess.masks import Masks, overlay_mask, resize_mask, static_saturation
+from .preprocess.medians import median_images
 from .preprocess.segment import segment_sky_water
 from .preprocess.shading import compute_shading
 from .report import plots
@@ -58,29 +59,6 @@ def _load_frames(paths: list[str], width: int, workers: int | None = None):
 def _native_size(path: str) -> tuple[int, int] | None:
     img = read_rgb(path)
     return None if img is None else (img.shape[1], img.shape[0])
-
-
-def _median_images(frames: pd.DataFrame, n_groups: int = 3, per_group: int = 12) -> list[np.ndarray]:
-    """Native-resolution per-pixel medians of bright clear frames, split chronologically."""
-    clear = frames[(frames["day_type"] == "clear")]
-    if clear.empty:
-        clear = frames
-    # frames near each day's maximum sun elevation
-    clear = clear[clear["sun_el"] >= 0.6 * clear.groupby("date_local")["sun_el"].transform("max")]
-    days = sorted(clear["date_local"].unique())
-    out = []
-    for chunk in np.array_split(np.array(days, dtype=object), min(n_groups, max(1, len(days)))):
-        sub = clear[clear["date_local"].isin(list(chunk))]
-        if sub.empty:
-            continue
-        sub = sub.iloc[np.linspace(0, len(sub) - 1, min(per_group, len(sub))).astype(int)]
-        imgs = [im for im in (read_rgb(p) for p in sub["path"]) if im is not None]
-        if not imgs:
-            continue
-        shape = imgs[0].shape
-        imgs = [im for im in imgs if im.shape == shape]
-        out.append(np.median(np.stack(imgs), axis=0).astype(np.uint8))
-    return out
 
 
 def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: bool = True,
@@ -205,7 +183,7 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
     log.info("%s epoch %d: preprocessing (%d frames)", cam_id, epoch_no, len(frames))
 
     # ---- masks and segmentation --------------------------------------------------
-    ctx.medians = _median_images(frames)
+    ctx.medians = median_images(frames)
     W, H = native_size
     h, w = rgb.shape[1:3]
     sky_n, water_n, seg_src = segment_sky_water(ctx.medians) if ctx.medians else (

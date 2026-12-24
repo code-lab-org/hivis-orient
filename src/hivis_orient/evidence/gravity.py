@@ -15,7 +15,7 @@ HFOV mostly reverts to a per-aspect-ratio mean, a proxy for the camera hardware)
 regressions' residual sds as floors.
 
 Finally the pitch prior, from whichever source, is truncated to the range the image itself
-allows without knowing the yaw (:func:`hivis_orient.horizon_check.yaw_free_bounds`: no sky
+allows without knowing the yaw (:func:`hivis_orient.evidence.pitch_bounds.yaw_free_bounds`: no sky
 below the lowest possible horizon, no water above it), by moment matching.
 """
 from __future__ import annotations
@@ -31,6 +31,7 @@ from ..geometry.camera import focal_from_hfov, gravity_from_vertical_vp, hfov_fr
 from ..parallel import on_device
 from ..preprocess.masks import resize_mask
 from .base import Context, Evidence, GeometryPrior
+from .pitch_bounds import yaw_free_bounds
 
 log = logging.getLogger(__name__)
 
@@ -231,7 +232,6 @@ def _bounded(ctx: Context, prior: GeometryPrior, params: dict) -> GeometryPrior:
     m = ctx.masks
     if m is None:
         return prior
-    from ..horizon_check import yaw_free_bounds
     try:
         b = yaw_free_bounds(m.sky, m.water, m.overlay, prior.pitch, prior.roll, prior.hfov, prior.hfov_sd)
     except Exception as e:  # noqa: BLE001 - a bound is a refinement; never fatal

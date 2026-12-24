@@ -1,7 +1,7 @@
 """The height and horizon summaries keep the cameras that a run does not include."""
 import pandas as pd
 
-from hivis_orient.height import update_summary
+from hivis_orient.finished import update_summary
 
 
 def _row(cam, epoch, h, **kw):
