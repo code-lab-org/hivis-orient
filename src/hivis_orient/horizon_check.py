@@ -35,7 +35,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import Settings
+from .config import DEM_FAR_SIZE, DEM_NEAR_SIZE, Settings
+from .parallel import shared_workers
 
 log = logging.getLogger(__name__)
 
@@ -148,8 +149,8 @@ def _horizon(lat: float, lon: float, settings: Settings, radius_m: float = POSIT
     from .geometry.horizon import Horizon, horizon_profile
     s = settings
     http = Http(default_interval=0.5 * s.throttle_scale)
-    near = fetch_dem(lat, lon, s.dem_near_radius_m, 1000, s.dem_dir, http)   # as the E7 module (cached)
-    far = fetch_dem(lat, lon, s.dem_radius_m, 1250, s.dem_dir, http)
+    near = fetch_dem(lat, lon, s.dem_near_radius_m, DEM_NEAR_SIZE, s.dem_dir, http)
+    far = fetch_dem(lat, lon, s.dem_radius_m, DEM_FAR_SIZE, s.dem_dir, http)
     x0, y0 = to_utm(lat, lon, near.epsg)
     gb = grid_bearing_of_north(lat, lon, near.epsg)
     g = np.arange(-radius_m, radius_m + 1e-6, POSITION_STEP_M) if radius_m >= POSITION_STEP_M else np.zeros(1)
@@ -206,7 +207,7 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
             sky, water, _ = segment_sky_water(meds)
             grays = [to_gray(im) for im in (read_rgb(p) for p in frames["path"])
                      if im is not None and im.shape[:2] == (cam.height, cam.width)]
-            ov = overlay_mask(np.stack(grays)) if len(grays) >= 3 else np.zeros_like(sky)
+            ov = overlay_mask(np.stack(grays), settings.cpu_workers) if len(grays) >= 3 else np.zeros_like(sky)
             lat, lon = float(o["camera"]["lat"]), float(o["camera"]["lng"])
             radius = POSITION_RADIUS_M
             if review and review["lat"] is not None and review["lng"] is not None:
@@ -281,7 +282,7 @@ def main(argv=None) -> None:
     ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args(argv)
     cams = list(a.cam_ids) or sorted(d.name for d in Path(a.fallback).iterdir() if d.is_dir())
-    settings = replace(Settings(), progress=False).ensure()
+    settings = replace(Settings(), progress=False, cpu_workers=shared_workers(a.workers)).ensure()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out) for c in cams]

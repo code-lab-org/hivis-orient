@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .batch import PTZ_PATTERN
 from .config import Settings
 from .geometry.circular import angdiff
 
@@ -43,7 +44,7 @@ def select_pilot(df: pd.DataFrame, n: int = 25, seed: int = 0) -> pd.DataFrame:
            & (df["createdDate"] < now - pd.Timedelta(days=240))
            & df["nwisId"].notna() & (df["hideCam"] != True)  # noqa: E712
            & df["lat"].notna()].copy()
-    d = d[~d["camDesc"].fillna("").str.contains(r"\bPTZ\b|pan tilt|trail cam", case=False, regex=True)]
+    d = d[~d["camDesc"].fillna("").str.contains(PTZ_PATTERN, case=False, regex=True)]
     rng = np.random.default_rng(seed)
     picks: list[str] = []
     reasons: dict[str, str] = {}

@@ -73,7 +73,7 @@ PRIOR_WEIGHT = 0.02                # score lost at one PRIOR_SD_M (x 1/2 r^2 / s
 SCORE_TOL = 0.02                   # solutions within this of the best score are acceptable
 ZW_OFFSETS = np.array([-1.0, -0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5])
 GAUGE_GRID = np.linspace(-1.0, 1.0, 5)  # coarse water levels across the gauge tolerance
-RAY_CHUNK = 1024                   # rays scored together (one thread's unit of work)
+RAY_CHUNK = 512                    # rays scored together (one thread's unit of work; no effect on scores)
 GAUGE_DIFF_NOTE = 0.5              # flag a gauge level this far from the lidar water surface (m)
 ZW_RANGE = (-1.0, 1.5)             # water level allowed relative to the DEM's water surface (m)
 RELIEF_RADIUS_M = 3.0              # ground relief around the camera: sensitivity to its position
@@ -481,15 +481,16 @@ class _Objective:
     offsets up to ``bound`` (m) and yaw corrections up to ``yaw_bound`` (deg). Without the yaw
     limit a weak shoreline match can turn the camera far from its measured direction."""
 
-    def __init__(self, scorer: _Scorer, bound: float, yaw_bound: float):
+    def __init__(self, scorer: _Scorer, bound: float, yaw_bound: float, workers: int | None = None):
         self.scorer, self.bounds = scorer, np.array([bound, bound, yaw_bound]) + 1e-9
+        self.workers = workers or default_workers()
         self.n = 0
 
     def __call__(self, pose, zws, Hs) -> tuple[float, float, float]:
         if (np.abs(pose) > self.bounds).any():
             return -1.0, float(zws[0]), float(Hs[0])
         self.n += 1
-        sc = self.scorer(tuple(pose), zws, Hs, workers=default_workers())
+        sc = self.scorer(tuple(pose), zws, Hs, workers=self.workers)
         iz, ih = np.unravel_index(int(np.argmax(sc)), sc.shape)
         return float(sc[iz, ih]), float(zws[iz]), float(Hs[ih])
 
@@ -515,7 +516,8 @@ def _nelder_mead(obj: _Objective, x0, scale, zws, Hs, maxfev: int = NM_MAXFEV) -
     return best
 
 
-def _yaw_scan(sc: "_Scorer", zws, yaw0: float, ysd: float, xy_radius: float) -> dict:
+def _yaw_scan(sc: "_Scorer", zws, yaw0: float, ysd: float, xy_radius: float,
+              workers: int | None = None) -> dict:
     """Best coarse shoreline score at each yaw around the circle (camera offsets on a
     YAW_SCAN_POS_STEP grid), and whether a yaw outside the orientation's window (+-2 sd)
     beats every yaw inside it by YAW_FLAG_MARGIN."""
@@ -524,7 +526,8 @@ def _yaw_scan(sc: "_Scorer", zws, yaw0: float, ysd: float, xy_radius: float) -> 
     offsets = [(dx, dy) for dx in grid for dy in grid]
     turns = [(y - yaw0 + 180.0) % 360.0 - 180.0 for y in yaws]
     sc._hits(H_GRID)                                          # shared by the threads
-    peak = iter(pmap(lambda p: float(sc(p, zws, H_GRID).max()), [(*o, d) for d in turns for o in offsets]))
+    peak = iter(pmap(lambda p: float(sc(p, zws, H_GRID).max()), [(*o, d) for d in turns for o in offsets],
+                     workers))
     curve, where = [], []
     for _ in yaws:
         best = (-1.0, 0.0, 0.0)
@@ -547,7 +550,8 @@ def _yaw_scan(sc: "_Scorer", zws, yaw0: float, ysd: float, xy_radius: float) -> 
 
 def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
                yaw_sd: float = 1.0, pitch_sd: float = 0.3, xy_radius: float = 40.0,
-               water_level: tuple[float, float] | None = None, yaw_check: bool = False) -> HeightFit:
+               water_level: tuple[float, float] | None = None, yaw_check: bool = False,
+               workers: int | None = None) -> HeightFit:
     """Fit the camera height above the water from image masks of any resolution.
 
     1. Grid search of camera offset and yaw correction on a COARSE_WIDTH image, with grids
@@ -566,6 +570,7 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
 
     With ``yaw_check`` the shoreline score is also scanned over the full circle of yaw
     (:func:`_yaw_scan`) and reported as a diagnostic; it neither flags nor changes the fit.
+    ``workers`` threads are used (default :func:`default_workers`); they do not change the result.
 
     The pitch uncertainty is at least PITCH_SD_FLOOR. Where a 1 deg pitch change moves the
     height by more than FAR_SHORE_REL of it or by more than FAR_SHORE_M_PER_DEG, the
@@ -609,14 +614,14 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     dyaws = np.linspace(-2 * ysd, 2 * ysd, n_yaw)
     poses = np.array([(dx, dy, dyaw) for dyaw in dyaws for dx in grid for dy in grid])
     sc_c._hits(H_GRID)                                        # shared by the threads
-    C = np.stack(pmap(lambda p: sc_c(tuple(p), zws, H_GRID), poses))  # (P, Z, H)
+    C = np.stack(pmap(lambda p: sc_c(tuple(p), zws, H_GRID), poses, workers))  # (P, Z, H)
     flat = C.reshape(len(poses), -1)
     top = flat.max(1)
     arg = flat.argmax(1)
     coarse = [(float(top[i]), *poses[i], float(zws[arg[i] // len(H_GRID)]), float(H_GRID[arg[i] % len(H_GRID)]))
               for i in range(len(poses))]
     coarse.sort(key=lambda t: (-t[0], np.hypot(t[1], t[2])))
-    ycheck = _yaw_scan(sc_c, zws, cam.yaw, ysd, xy_radius) if yaw_check else {}
+    ycheck = _yaw_scan(sc_c, zws, cam.yaw, ysd, xy_radius, workers) if yaw_check else {}
     near_best = [t for t in coarse if t[0] >= coarse[0][0] - COARSE_TIE]
     coarse_range = (min(t[5] for t in near_best), max(t[5] for t in near_best))
 
@@ -643,7 +648,7 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
                                  interpolation=cv2.INTER_NEAREST), np.ones((k, k), np.uint8)) > 0
     rays_f, obs_f, valid_f = masks(FINE_WIDTH, band)
     sc_f = _Scorer(rays_f, terr, obs_f, max(1, round(SHORE_TOL_FRAC * FINE_WIDTH)), S_FINE)
-    obj = _Objective(sc_f, xy_radius + step, 2 * ysd)
+    obj = _Objective(sc_f, xy_radius + step, 2 * ysd, workers)
     scale = (step / 2, step / 2, max(0.25, ysd / 2))
     refined = []
 

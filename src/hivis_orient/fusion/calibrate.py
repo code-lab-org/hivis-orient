@@ -140,13 +140,6 @@ def _angles(cos_ang: np.ndarray) -> np.ndarray:
     return np.degrees(np.arccos(np.clip(cos_ang, -1, 1)))
 
 
-def angular_errors(cam: Camera, obs: pd.DataFrame) -> np.ndarray:
-    """Angle (deg) between each observation's pixel ray and its target direction."""
-    rays = cam.pixel_rays(obs[["u", "v"]].to_numpy())
-    d = enu_dir(obs["t_az"].to_numpy(), obs["t_el"].to_numpy())
-    return _angles((rays * d).sum(axis=1))
-
-
 def track_coherence(ib: pd.DataFrame, cam: Camera) -> tuple[int, float]:
     """(pairs, coherence) for inliers ``ib``: consecutive same-day, same-kind detections whose
     predicted image motion is visible; coherence is the share whose observed motion points the
