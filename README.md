@@ -39,6 +39,8 @@ hivis-orient --output-dir outputs_noprior run --cams pilot_cameras.txt --no-meta
 hivis-orient --output-dir outputs_noprior validate             # vs directions stated in camDesc
 hivis-orient summarize
 hivis-orient run --cams terrain_cameras.txt --no-dem           # skip E7 (no 3DEP requests)
+hivis-orient --output-dir outputs_cw evaluate                  # score the fusion with calibrations hidden
+hivis-orient --output-dir outputs_cw fit-reliability           # refit fusion/reliability.json
 ```
 
 `terrain_cameras.txt` lists mountain and volcano cameras with sky in view, used to exercise E7.
@@ -62,7 +64,10 @@ Global options:
 - `--data-dir` (default `./data`, the download cache)
 - `--output-dir` (default `./outputs`)
 - `--lookback-days` (default 365)
+- `--reliability FILE` (the fusion's reliability table; default the packaged `fusion/reliability.json`)
 - `-v` (verbose logging)
+
+`analyze`, `run` and `batch` also take `--no-resample` (no targeted re-sampling, see Calibration) and `--reviewed-positions` (use reviewed camera positions, see Fusion).
 
 Without a key, NIMS allows 2,000 requests per hour per IP address and answers `429 OVER_RATE_LIMIT` beyond that. The pipeline therefore spaces keyless NIMS requests at least 1.9 s apart in aggregate (multiplied by the worker count, per worker), and it lists a camera's frames one calendar month at a time instead of one day at a time. That is about 13 listing requests per camera instead of about 65. A month that hits the listing limit is split in half until it fits. Closed months are cached.
 
@@ -99,9 +104,9 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 | E1 | `metadata_prior` | yaw (prior) | Phrases in `camDesc` (cardinal / up- or downstream / bank) combined with the NHD flow bearing, as von Mises priors. When the description has no up/downstream phrase, the camera name is read too ("… Upstream", "Downstream View"; not "Downstream of …", which is a location). The flow bearing comes from NLDI, else from NHD high-resolution flowlines, preferring the river named in the metadata |
 | E2 | `sun_detect` | yaw, pitch, roll, f | Saturated blobs with bloom in the sky, matched to the solar ephemeris (NREL SPA via pvlib). Bright spots that stay put while the sun moves are discarded |
 | E3 | `glint` | yaw, pitch, roll, f | Specular glitter on water, at the mirrored sun direction (az, −el) |
-| E4 | `illumination_stats` | yaw | Sky saturation peaks when the sun is near the optical axis; visible-shadow fraction (from a per-day lit reference) is highest when back-lit and lowest when the sun is behind the camera |
-| E5 | `shadow_vp` | yaw (≈180° ambiguity) | LSD on shading-ratio images. Shadows of vertical objects meet at the vanishing point of the anti-solar azimuth |
-| E6 | `gravity` | pitch, roll, HFOV | GeoCalib (ECCV 2024), with a cross-check from the vertical vanishing point |
+| E4 | `illumination_stats` | yaw | Sky saturation peaks when the sun is near the optical axis (glare). The visible-shadow fraction (from a per-day lit reference) varies with the sun's angle to the axis; both signs of that trend are kept as separate components, because on sun-calibrated cameras shadows were *less* visible when facing the sun twice as often as more (flare and auto-exposure lift them). The fusion weights glare and each shadow sign by its fitted reliability |
+| E5 | `shadow_vp` | yaw axis (exact 180° ambiguity) | LSD on shading-ratio images. Shadows of vertical objects meet at the vanishing point of the anti-solar azimuth. The likelihood is exactly symmetric under a 180° turn (*axial*), so E5 constrains the axis of view, never which way along it |
+| E6 | `gravity` | pitch, roll, HFOV | GeoCalib (ECCV 2024), corrected for its bias on HIVIS scenes, with a cross-check from the vertical vanishing point; then bounded by the image (see below) |
 | E7 | `skyline_dem` | yaw (pitch, HFOV) | The terrain horizon rendered from 3DEP is matched to the skyline in the sky mask (see below) |
 
    **E7 terrain skyline** (`evidence/skyline_dem.py`, `geometry/horizon.py`, `api/dem.py`):
@@ -112,17 +117,24 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
    - A match is used only if the terrain horizon in the fitted view has at least 2° of relief. Smaller bumps are comparable to the 0.3–0.5° residual floor; tree lines over low bluffs fit them in several directions.
    - **Lens check:** the match is repeated with the HFOV off by ±5°. On a smooth, low-relief skyline (one broad bluff), the match can slide along the feature to absorb a small error in image scale. In the pilot, Fremont's skyline yaw moved 21° when its calibrated HFOV changed by 4.5°, with a confident-looking peak both times. A match is robust only if its yaw moves 5° or less and its peak margin stays at 6 nats or more. Otherwise E7 is kept as a coarse cue with a 15° systematic error instead of 3°, and it does not count as a fitted skyline.
    - Columns are tempered to one independent column per 5° of skyline. If yaws more than 15° apart fit within 3 nats of each other, the module reports "ambiguous skyline" and is not used. This is common for gentle skylines when HFOV and pitch are unknown.
+
+   **E6 geometry prior** (`evidence/gravity.py`):
+   - Against 327 accepted sun/glint calibrations, GeoCalib read the pitch about 7° too high (error sd 8°, against the 3° floor once used) and the HFOV about 26° too narrow, with little correlation (0.42). Its pitch is therefore corrected by a regression (calibrated ≈ 0.92 × GeoCalib − 9°, sd 8°). Its HFOV mostly reverts to the mean for the frame's aspect ratio, a proxy for the camera hardware (about 78° for 16:9, 85° for 4:3, sd 15°). Its roll sd is floored at 2.5°, the robust spread of its roll error. The coefficients are in `fusion/reliability.json` and are refitted by `fit-reliability`. `orientation.json` keeps GeoCalib's raw values (`geocalib_pitch_deg`, …).
+   - The pitch prior, from any source, is then truncated to the range the image allows before the yaw is known, by moment matching. The sky's lower edge cannot be below the lowest possible horizon (the sea-level horizon from 30 m, −0.2°), and water cannot be above 0°. Both tests use the central columns, at the HFOV ±2 sd, keeping the weaker bound (`pitch_bounds` in E6's output). This is the yaw-free part of the horizon check below.
 5. **Calibration** (`fusion/calibrate.py`):
    - RANSAC over sun/glint detections, then a robust least-squares fit of (yaw, pitch, roll, log f) on angular residuals. The soft-L1 loss applies to the detections only; the weak priors from E6 stay Gaussian, so the fit cannot discount them as outliers. A roll measured by E6 (GeoCalib or the vertical vanishing point) also bounds the fit to ±3 sd (1° floor): with tens of detections the data outweigh one prior term, and spurious glint (sunlit gravel, scattered glitter) could otherwise be fitted by tilting the camera. `orientation.json` records the bounds and whether roll ended on one. A radial distortion term `k1` (one-parameter division model, x_n = x_d / (1 + k1 r_d²)) is added once there are 20 or more inliers. Unlike the polynomial model, it gives every pixel up to 90° off-axis a ray, so strong barrel distortion does not fold back inside the frame. The reported HFOV/VFOV is the true angle between the rays through opposite image edges, not the pinhole value 2·atan(W/2f).
    - Acceptance needs consistency (enough inliers, several days, a spread of solar azimuths, a small RMS) **and** a permutation null test. Detections are randomly re-paired with other detections' sun positions and the fit is re-run 5 times. The real inlier count must be at least 1.5× and at least 4 more than the best shuffled count. This rejects static highlights, clouds and glitter, which fit equally well after shuffling.
    - Acceptance also needs a **sun track**: at least 4 pairs of consecutive same-day inliers, at most 2 h apart, where the predicted sun moves visibly (≥ 2% of the image width). At least 70% of these pairs must move through the image in the predicted direction (cosine > 0.5). Isolated detections only test positions, and a flexible camera (roll, focal length, k1) can fit those by chance even when it beats the shuffled fits. Cameras that photograph once or twice a day therefore cannot reach class A from the sun alone.
-6. **Fusion** (`fusion/posterior.py`):
+   - **Targeted re-sampling.** In the batch, half the epochs had a fit rejected only for want of data, most often for lack of a sun track: a median of 0 track pairs, 1–2 inliers per day, mostly glint, and mostly hourly cameras. For a tight fit (rms within the limit) that passed or did not reach the permutation null, the rejected camera model predicts on which other clear days of the epoch the sun would be in the sky region, or its glint on the water. Up to 12 such days with at least 2 predicted frames are fetched (the predicted frames and one neighbour either side), and the calibration is repeated on all detections. The prediction only chooses where to look: a wrong fit predicts frames in which nothing is found, and the acceptance tests are unchanged. The new frames are added to the manifest, so a rerun uses them as ordinary frames and does not re-sample. `resampling` in the calibration's output records the result, with the fit before.
+6. **Fusion** (`fusion/posterior.py`, `fusion/reliability.py`):
    - Sums the yaw log-likelihoods on a 1° grid, and adds the calibration term (sd ≥ 1°) when that fit is accepted.
-   - Before summing, the statistical modules are convolved with a systematic-error kernel (E7 3°, or 15° when its lens check fails; E5 8°; E4 20°). After tempering for temporal autocorrelation, this stops large frame counts from producing falsely narrow intervals.
+   - Before summing, each statistical curve (E4's glare and two shadow components, E5, E7) is calibrated by its **reliability**: tempered by τ, convolved with a systematic-error kernel of width sd, and mixed with a flat outlier share ε, `L = (1 − ε)·q + ε`. The outlier share bounds how strongly one module can pull the result when it is wrong for a camera. The values depend on a coarse **context bin** of the scene: how much sky is in view (E4), how many moving shadow edges were found (E5), whether E7's lens check passed. They are fitted by maximum likelihood of the known yaw on epochs with an accepted calibration (`fit-reliability`, below) and stored in `fusion/reliability.json`. A component whose fitted information is not significant is not used. E7's own widening to 15° when its lens check fails is kept. Each metadata directive (E1) is a similar mixture, with a spread and an outlier share fitted per kind (cardinal phrase, up/downstream phrase, name tag, bank, river in view).
+   - The yaw has an **axis** and a **sense** (which way along the axis), and the modules constrain them differently. E5 is axial: it supports the axis only. For every other module, `sense_margin_nats` in `modules_vs_final` is how much it prefers the result to the opposite direction. `p_opposite_direction` in the estimate is the posterior mass within 45° of the opposite direction.
    - Confidence classes:
      - **A**: the sun/glint geometric calibration was accepted. A marginal fit, with fewer than twice the permutation-null inliers, also needs an image cue that agrees within 30°; otherwise it is reported as B and flagged.
-     - **B**: two or more informative image cues agree with the result, and the 95% interval is ≤ 120° wide.
-     - **C**: weak or ambiguous image evidence.
+     - **B**: two or more informative image cues agree with the result (E5 on the axis); at least one non-axial image cue prefers this direction to the opposite one by 1 nat and none prefers the opposite; `p_opposite_direction` ≤ 0.1; and the 95% interval is ≤ 120° wide. Under the earlier rule (any two agreeing cues), 270 of 281 class-B epochs in the batch were E4 + E5. E5 agrees with either direction, and E4's shadow term chose the wrong one on two thirds of the sun-calibrated cameras, so the median error of the reviewed class-B results was 134°.
+     - **C**: weak or ambiguous image evidence. When the axis is supported but the direction is not, the result is flagged with the opposite azimuth to check.
+   - **Reviewed positions** (`--reviewed-positions`, off by default): the camera position from `reviews/orientation_reviews.csv`, where there is one, replaces the NIMS position for the flow bearing, the river-in-view term and E7. A camera with no reviewed position of its own takes that of a camera with the same NIMS coordinates (within 5 m), typically two cameras given the gauge's coordinates. Only positions are taken from reviews, never azimuths.
 
 ## Outputs
 
@@ -135,10 +147,25 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 - `skyline_match.png`: the 3DEP horizon projected with E7's best fit over a median frame, plus the horizon profile with the fitted skyline rays.
 - `fov_map.png`: view wedge and 95% interval on USGS orthoimagery, with the NHD downstream bearing.
 - `masks.png`, `sun_glint_inliers.csv`.
+- `likelihoods.npz`: each module's raw yaw curve (before the reliability calibration), and E4's components, on the yaw grid. With `orientation.json`'s `context` (the scene features that choose the reliability bins), it lets the fusion be refitted and re-run offline.
 
 Re-analysing a camera removes the results of epochs that the new run no longer finds.
 
 `outputs/summary.csv` has one row per camera and epoch. `validation.csv` is written by `validate`.
+
+## Fitting and evaluating the fusion
+
+```bash
+hivis-orient --output-dir outputs_cw evaluate                  # cross-validated, calibrations hidden
+hivis-orient --output-dir outputs_cw evaluate --reliability-table src/hivis_orient/fusion/reliability.json
+hivis-orient --output-dir outputs_cw fit-reliability --geometry-source outputs_all
+```
+
+An accepted sun/glint calibration fixes the yaw to about 1°, so those epochs are ground truth for everything else. `evaluate` hides each calibration and fuses the remaining modules from the saved curves. That is the situation of every camera without a calibration. It scores the result against the calibration, and also against reviewed azimuths for epochs without one. By default it cross-validates: cameras are split into 5 folds, and each fold's reliability table is fitted without that fold's cameras. The same epochs are also scored under the earlier rules (fixed systematic-error widths, E4's shadow term with its original sign, class B from any two agreeing cues). It writes `evaluation.csv` with one row per epoch.
+
+`fit-reliability` fits the table on all of them and writes `fusion/reliability.json` (or `--out`). `--geometry-source` adds output directories for the GeoCalib regressions only, since those need no saved curves. `--with-reviews` also fits on reviewed azimuths. That makes the reviews training data, so leave it off when they are to validate.
+
+Calibrated cameras see the sun, so they look higher and wider than average. The context bins are there to keep the fitted values from depending on that, but reviewed non-calibrated cameras remain the check that matters.
 
 ## Reviewing results
 
@@ -215,7 +242,8 @@ The tests cover:
 - the description and camera-name parsers, and the NHD flow-direction fallback
 - the roll bound under a measured roll prior
 - camera height: synthetic shorelines, the gauge water level, lidar water carving, and the far-shoreline label; NWIS parsing and datum shifts; the TAT-C export
-- the horizon check on a synthetic plain
+- the horizon check on a synthetic plain, and its yaw-free pitch bounds catching too steep and too shallow priors
+- the reliability calibration (outlier share bounds a confident curve; unused components left out; E7's own widening kept), the exact axial symmetry of E5, class B needing a direction cue and failing on a contradicting one, the GeoCalib correction, pitch truncation, E1 directive mixtures, which rejected fits ask for re-sampling, the day selection of targeted re-sampling, fitting the table from synthetic known yaws (outlier share recovered, noise rejected, the wrong shadow sign turned off), and reviewed and co-located positions
 - E7: yaw recovery from a synthetic mountain skyline (with unknown pitch, roll, HFOV and distortion, and with a tree line), ambiguity on a periodic horizon, the lens check (passes a sharp mountain skyline, flags a smooth bluff), the overlay-aware skyline extraction, and DEM ray marching with grid convergence
 
 ## Validation (pilot)

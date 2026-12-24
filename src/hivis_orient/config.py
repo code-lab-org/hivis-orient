@@ -68,6 +68,17 @@ class Settings:
     dem_min_dist_m: float = 200.0     # ignore terrain closer than this (camera position error)
     camera_height_m: float = 5.0      # assumed camera height above the DEM surface
 
+    # Fusion: per-module reliabilities and GeoCalib corrections (None: the packaged
+    # fusion/reliability.json; see fusion/reliability.py and `hivis-orient fit-reliability`)
+    reliability_path: Path | None = None
+    # Targeted re-sampling for a sun/glint fit that fails only for want of a sun track
+    resample_track: bool = True
+    resample_max_days: int = 12
+    # Camera positions from reviews (reviews/orientation_reviews.csv) for the position-
+    # dependent modules (flow bearing, river-in-view, E7); co-located cameras without their
+    # own reviewed position share their neighbour's. Off by default: reviews validate.
+    reviewed_positions: bool = False
+
     @property
     def nims_interval(self) -> float:
         """Seconds between NIMS requests from one process (before throttle_scale)."""

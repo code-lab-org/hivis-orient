@@ -41,6 +41,21 @@ class CalibResult:
     track_coherence: float = float("nan") # share of those whose image motion follows the prediction
     roll_bounds: tuple[float, float] | None = None   # allowed roll range (measured roll only)
     roll_at_bound: bool = False
+    # which acceptance tests passed: consistency (inliers/days/azimuth span/rms), null
+    # (permutation test; None when not run), tracked (sun track); and the fit's rms limit
+    gates: dict = field(default_factory=dict)
+    resampling: dict | None = None        # targeted re-sampling for a missing sun track (pipeline)
+
+    @property
+    def wants_more_data(self) -> bool:
+        """A tight fit rejected only for want of data (too few days or azimuth spread, or no
+        sun track), not by the permutation null test: more frames could decide it."""
+        g = self.gates
+        if self.accepted or self.camera is None or not g or self.n_inliers < 4:
+            return False
+        if g.get("null") is False or not g.get("rms_ok", False):
+            return False
+        return not g.get("consistency", False) or not g.get("tracked", False)
 
     def to_dict(self) -> dict:
         d = {"accepted": self.accepted, "n_obs": self.n_obs, "n_inliers": self.n_inliers,
@@ -48,7 +63,9 @@ class CalibResult:
              "track_coherence": self.track_coherence,
              "rms_deg": self.rms_deg, "reason": self.reason, "sd": self.sd,
              "roll_bounds_deg": None if self.roll_bounds is None else list(self.roll_bounds),
-             "roll_at_bound": self.roll_at_bound}
+             "roll_at_bound": self.roll_at_bound, "gates": self.gates}
+        if self.resampling is not None:
+            d["resampling"] = self.resampling
         if self.camera is not None:
             d["camera"] = self.camera.to_dict()
         return d
@@ -404,15 +421,20 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
     broad_max = rms_max + 0.5
     broad = n_in >= 8 and n_days >= 3 and az_span >= 10.0 and rms < broad_max
     ok = strict or broad
+    consistent = ok
     if broad and not strict:
         rms_max = broad_max
     null_max = None
+    null_ok = None
     if ok and null_trials > 0:
         null_max = _null_max_inliers(obs, W, H, prior, tol_deg, seed, null_trials)
-        ok = n_in >= max(1.5 * null_max, null_max + 4)
+        null_ok = n_in >= max(1.5 * null_max, null_max + 4)
+        ok = null_ok
     pairs, coh = track_coherence(ib, cam)
     tracked = pairs >= TRACK_MIN_PAIRS and coh >= TRACK_MIN_COHERENCE
     ok = ok and tracked
+    gates = {"consistency": bool(consistent), "null": None if null_ok is None else bool(null_ok),
+             "tracked": bool(tracked), "rms_ok": bool(rms < broad_max)}
     reason = "" if ok else (
         f"inliers={n_in} days={n_days} span_h={span_h:.1f} az_span={az_span:.1f} rms={rms:.2f} "
         f"(max {rms_max:.2f}) null_max_inliers={null_max} track_pairs={pairs} "
@@ -425,4 +447,4 @@ def calibrate(obs: pd.DataFrame, W: int, H: int, prior: GeometryPrior,
     return CalibResult(ok, cam, _standard_deviations(x, res, W, H), n_groups, n_in, rms, ib, reason,
                        null_max_inliers=null_max, track_pairs=pairs, track_coherence=coh,
                        roll_bounds=rb if prior.source in MEASURED_ROLL else None,
-                       roll_at_bound=bool(at_bound))
+                       roll_at_bound=bool(at_bound), gates=gates)

@@ -6,6 +6,17 @@ images of the epoch and combined by inverse-variance weighting.
 Cross-check / fallback: vertical vanishing point from near-vertical LSD segments
 (RANSAC), giving pitch and roll for the prior focal length.
 Conventions are converted to this package's (see geometry.camera).
+
+GeoCalib is out of its training domain on HIVIS scenes, and biased there. Against 327
+accepted sun/glint calibrations it read the pitch ~7 deg too high (error sd 8 deg, not the
+3 deg floor once used) and the HFOV ~26 deg too narrow, with little correlation (0.42).
+Its values are therefore corrected by the regressions in fusion/reliability.json (the
+HFOV mostly reverts to a per-aspect-ratio mean, a proxy for the camera hardware), with the
+regressions' residual sds as floors.
+
+Finally the pitch prior, from whichever source, is truncated to the range the image itself
+allows without knowing the yaw (:func:`hivis_orient.horizon_check.yaw_free_bounds`: no sky
+below the lowest possible horizon, no water above it), by moment matching.
 """
 from __future__ import annotations
 
@@ -15,6 +26,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
+from ..fusion.reliability import aspect_class, for_settings
 from ..geometry.camera import focal_from_hfov, gravity_from_vertical_vp, hfov_from_focal, vp_sin_error
 from ..preprocess.masks import resize_mask
 from .base import Context, Evidence, GeometryPrior
@@ -169,9 +181,14 @@ def run(ctx: Context) -> tuple[Evidence, GeometryPrior]:
         pitch, psd = comb("pitch")
         roll, rsd = comb("roll")
         hfov, hsd = comb("hfov")
-        # GeoCalib's stated uncertainties are optimistic on out-of-domain scenes: floor them
-        prior = GeometryPrior(pitch, max(psd, 3.0), roll, max(rsd, 1.0), hfov, max(hsd, 10.0), "geocalib")
-        params.update({"geocalib": est, "method": "geocalib"})
+        # corrected for GeoCalib's bias on these scenes (see the module docstring); its
+        # stated uncertainties are optimistic, so the regressions' residuals are floors
+        g = (ctx.reliability or for_settings(s)).geometry
+        asp = aspect_class(W, H)
+        prior = GeometryPrior(g.pitch(pitch), max(psd, g.pitch_sd), roll, max(rsd, g.roll_sd),
+                              g.hfov(hfov, asp), max(hsd, g.hfov_sd), "geocalib")
+        params.update({"geocalib": est, "method": "geocalib", "geocalib_pitch_deg": pitch,
+                       "geocalib_hfov_deg": hfov, "geocalib_roll_deg": roll, "aspect": asp})
     elif vp is not None and n_vp >= 8:
         prior = GeometryPrior(params["vp_pitch_deg"], 6.0, params["vp_roll_deg"], 2.0,
                               base.hfov, base.hfov_sd, "vertical_vp")
@@ -179,7 +196,45 @@ def run(ctx: Context) -> tuple[Evidence, GeometryPrior]:
     else:
         prior = base
         params["method"] = "default_prior"
+    prior = _bounded(ctx, prior, params)
     params.update({"pitch_deg": prior.pitch, "pitch_sd": prior.pitch_sd, "roll_deg": prior.roll,
                    "roll_sd": prior.roll_sd, "hfov_deg": prior.hfov, "hfov_sd": prior.hfov_sd})
     return Evidence("E6_gravity", prior.source != "default", params=params,
                     note=params["method"]), prior
+
+
+def truncate_pitch(prior: GeometryPrior, lo: float | None, hi: float | None,
+                   min_sd: float = 1.0) -> GeometryPrior:
+    """``prior`` with its pitch Gaussian truncated to [lo, hi] and moment-matched."""
+    from dataclasses import replace
+
+    from scipy.stats import truncnorm
+    sd = max(prior.pitch_sd, 1e-3)
+    a = -np.inf if lo is None else (lo - prior.pitch) / sd
+    b = np.inf if hi is None else (hi - prior.pitch) / sd
+    if not a < b:
+        return prior
+    if a > 8 or b < -8:          # far outside: the moments are numerically unstable
+        edge = lo if a > 8 else hi
+        return replace(prior, pitch=float(edge), pitch_sd=min_sd)
+    m, v = truncnorm.stats(a, b, loc=prior.pitch, scale=sd, moments="mv")
+    return replace(prior, pitch=float(m), pitch_sd=max(float(np.sqrt(v)), min_sd))
+
+
+def _bounded(ctx: Context, prior: GeometryPrior, params: dict) -> GeometryPrior:
+    """The prior truncated to the image's yaw-free pitch bounds (recorded in ``params``)."""
+    m = ctx.masks
+    if m is None:
+        return prior
+    from ..horizon_check import yaw_free_bounds
+    try:
+        b = yaw_free_bounds(m.sky, m.water, m.overlay, prior.pitch, prior.roll, prior.hfov, prior.hfov_sd)
+    except Exception as e:  # noqa: BLE001 - a bound is a refinement; never fatal
+        log.warning("pitch bounds failed: %s", e)
+        return prior
+    b["applied"] = not b["conflict"] and (b["pitch_min_deg"] is not None or b["pitch_max_deg"] is not None)
+    b["pitch_before_deg"], b["pitch_sd_before_deg"] = round(prior.pitch, 2), round(prior.pitch_sd, 2)
+    params["pitch_bounds"] = b
+    if not b["applied"]:
+        return prior
+    return truncate_pitch(prior, b["pitch_min_deg"], b["pitch_max_deg"])

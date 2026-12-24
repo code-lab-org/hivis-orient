@@ -10,6 +10,12 @@
 * Weak "river in view" term: bearing from the camera to the nearest flowline, sd 75 deg,
   only when the camera coordinates are 25 m - 1 km from the river (gauge coordinates are
   often reused for the camera, which makes this term meaningless at ~0 m).
+
+Each directive is a mixture: with probability ``eps`` the phrase (or the flow bearing it
+relies on) is wrong, and the term is flat. ``eps`` and a floor on the spread are fitted per
+kind of directive against sun-calibrated cameras (fusion/reliability.py): descriptions say
+"north" for cameras looking across a north-flowing river, and gauge flowlines can be the
+wrong channel, so no phrase can rule a direction out completely.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..fusion.reliability import CurveParams, load as load_reliability
 from ..geometry.circular import vonmises_ll
 from .base import Context, Evidence
 
@@ -154,6 +161,25 @@ def stated_azimuth(desc: str) -> float | None:
     return az.pop() if len(az) == 1 else None
 
 
+def reliability_kind(d: Directive | str) -> str:
+    """The reliability class of a directive (or of the "river_in_view" term)."""
+    if isinstance(d, str):
+        return d
+    if d.kind == "cardinal":
+        return "cardinal"
+    if d.kind.startswith("bank"):
+        return "bank"
+    return "name_stream" if d.text.startswith("name:") else "stream"
+
+
+def directive_ll(grid: np.ndarray, mu: float, sigma: float, kind: str, rel=None) -> tuple[np.ndarray, float, float]:
+    """(log-likelihood, sd, eps) of one directive: a von Mises of at least the fitted spread,
+    mixed with a flat outlier component."""
+    rp = (rel or load_reliability()).directive(kind)
+    sd = max(float(sigma), rp.sd)
+    return CurveParams(eps=rp.eps).apply(vonmises_ll(grid, mu % 360.0, sd), grid), sd, rp.eps
+
+
 def run(ctx: Context, use_cardinal: bool = True) -> Evidence:
     grid = ctx.grid
     desc = ctx.cam.get("camDesc") or ""
@@ -173,12 +199,17 @@ def run(ctx: Context, use_cardinal: bool = True) -> Evidence:
                   "bank_left": fb + 90.0, "bank_right": fb - 90.0}.get(d.kind)
         if mu is None:
             continue
-        ll += vonmises_ll(grid, mu % 360.0, d.sigma)
-        used.append({"kind": d.kind, "azimuth": float(mu % 360.0), "sigma": d.sigma, "text": d.text})
+        rk = reliability_kind(d)
+        term, sd, eps = directive_ll(grid, mu, d.sigma, rk, ctx.reliability)
+        ll += term
+        used.append({"kind": d.kind, "azimuth": float(mu % 360.0), "sigma": d.sigma, "text": d.text,
+                     "reliability_kind": rk, "sd_used": sd, "eps": eps})
     if flow is not None and 25.0 <= flow.distance_to_river_m <= 1000.0:
-        ll += vonmises_ll(grid, flow.bearing_to_river_deg, 75.0)
+        term, sd, eps = directive_ll(grid, flow.bearing_to_river_deg, 75.0, "river_in_view", ctx.reliability)
+        ll += term
         used.append({"kind": "river_in_view", "azimuth": flow.bearing_to_river_deg, "sigma": 75.0,
-                     "text": f"river {flow.distance_to_river_m:.0f} m away"})
+                     "text": f"river {flow.distance_to_river_m:.0f} m away",
+                     "reliability_kind": "river_in_view", "sd_used": sd, "eps": eps})
     params = {"directives": used, "stated_azimuth_deg": stated_azimuth(desc)}
     if flow is not None:
         params["flow_downstream_bearing_deg"] = flow.downstream_bearing_deg

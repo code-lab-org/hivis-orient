@@ -1,0 +1,16 @@
+{
+ "source": "defaults (not yet fitted)",
+ "meta": {},
+ "geometry": {
+  "pitch_slope": 0.92,
+  "pitch_offset": -9.1,
+  "pitch_sd": 7.9,
+  "hfov_slope": 0.59,
+  "hfov_intercept": {"16:9": 46.2, "3:2": 61.6, "4:3": 51.2},
+  "hfov_sd": 14.9,
+  "roll_sd": 2.5,
+  "n": 327
+ },
+ "directives": {},
+ "curves": {}
+}

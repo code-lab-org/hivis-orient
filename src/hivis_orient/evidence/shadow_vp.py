@@ -11,7 +11,8 @@ e from the line joining its midpoint to V_t is scored with a mixture
     p(e) = pi * HalfNormal(e; sigma) + (1 - pi) * Uniform(0, 90)
 (shadows of non-vertical objects are the outliers). The log-likelihood is tempered so
 each frame contributes roughly one segment's worth of information. There is an
-approximate 180 deg ambiguity, which E4 resolves.
+exact 180 deg ambiguity (the evidence is *axial*): the fusion counts E5 as support for
+the axis of view only, and other modules must decide which way along it.
 """
 from __future__ import annotations
 
@@ -130,7 +131,8 @@ def run(ctx: Context, min_sun_el: float = 8.0, max_frames: int = 600) -> Evidenc
     # frames within a day share shadow casters: ~2 effective frames per day
     n_days = int(fr.loc[sel, "date_local"].nunique())
     ll = ll * min(1.0, 2.0 * n_days / max(frames_with, 1))
-    return Evidence("E5_shadow_vp", True, ll_yaw=ll,
+    # exactly 180-deg symmetric (V_t is the same point for yaw and yaw + 180): axial
+    return Evidence("E5_shadow_vp", True, ll_yaw=ll, axial=True,
                     params={"n_segments": n_seg, "frames_with_segments": frames_with,
                             "hfov_used": pr.hfov, "pitch_used": pr.pitch},
                     diagnostics={"frames": sel.tolist()},

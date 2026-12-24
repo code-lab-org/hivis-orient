@@ -1,14 +1,26 @@
 """Combine evidence into a final orientation estimate with uncertainty and a confidence class.
 
-Yaw: sum of per-module log-likelihoods on the grid (the metadata prior is optional).
+Yaw: sum of per-module log-likelihoods on the grid (the metadata prior is optional). Each
+statistical curve is first calibrated by its fitted reliability (fusion/reliability.py):
+tempered, widened by its systematic error, and mixed with a flat outlier share, so that
+no single module can be both confidently and wrongly decisive.
 If the sun/glint calibration is accepted it contributes a von Mises term with its fitted
 standard deviation, and it supplies pitch/roll/HFOV; otherwise those come from E6.
+
+The yaw has two parts that the modules constrain differently: the *axis* of view and the
+*sense* along it. E5 (shadow vanishing points) is exactly 180-degree symmetric: it can
+confirm the axis, never the sense. Agreement is judged accordingly.
 
 Confidence classes
   A  accepted sun/glint calibration (geometric, sub-degree to few-degree accuracy); a
      marginal fit (< 2x the permutation-null inlier count) needs an agreeing image cue
-  B  at least two independent image cues are informative and agree with the result, and
-     the 95% azimuth interval is at most 120 deg wide (rules out 180-deg-ambiguous posteriors)
+  B  without a calibration: at least two informative image cues agree with the result
+     (axial cues on the axis), at least one non-axial image cue favours this sense over
+     the opposite one by SENSE_NATS and none favours the opposite, the posterior mass
+     near the opposite direction is at most P_FLIP_MAX, and the 95% azimuth interval is
+     at most 120 deg wide. Before these rules, class B was in practice "E4 says so": E5
+     agreed with either sense, and E4's shadow cue chose the wrong one in two thirds of
+     the sun-calibrated cameras (median error of reviewed B results: 134 deg).
   C  otherwise (weak image evidence; result driven by the prior or by one cue)
 """
 from __future__ import annotations
@@ -18,16 +30,15 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from ..evidence.base import Evidence, GeometryPrior
-from ..geometry.circular import angdiff, circ_mean, credible_arc, information, posterior, smooth_ll
+from ..geometry.circular import angdiff, circ_mean, credible_arc, information, posterior
 from .calibrate import CalibResult
+from .reliability import Reliability, context_bin, load
 
 INFO_MIN = 0.3        # nats: a module counts as informative above this
 AGREE_NATS = 2.0      # a module agrees if the result lies within this many nats of its maximum
-# Systematic-error floors (deg): model mismatch that more frames cannot average away
-# (non-vertical shadow casters, sloped ground, errors in the pitch/HFOV used, scene-specific
-# photometry; for E7, camera position error and DEM/segmentation error). Each likelihood is
-# convolved with a von Mises kernel of this width.
-SYSTEMATIC_SD = {"E4_illumination_stats": 20.0, "E5_shadow_vp": 8.0, "E7_skyline_dem": 3.0}
+SENSE_NATS = 1.0      # a module favours a sense if it prefers it to the opposite by this much
+P_FLIP_MAX = 0.10     # class B: posterior mass within FLIP_HALF_DEG of the opposite direction
+FLIP_HALF_DEG = 45.0
 
 
 def _ll_at(ll: np.ndarray, grid: np.ndarray, yaw: float) -> float:
@@ -36,13 +47,49 @@ def _ll_at(ll: np.ndarray, grid: np.ndarray, yaw: float) -> float:
     return float(ll[i] - np.nanmax(ll))
 
 
-def with_systematic_error(e: Evidence, grid: np.ndarray) -> Evidence:
-    """``e`` with its yaw likelihood widened by its module's systematic error (a copy)."""
-    if not e.available or e.ll_yaw is None or e.name not in SYSTEMATIC_SD:
+def sense_margin(ll: np.ndarray, grid: np.ndarray, yaw: float) -> float:
+    """How much ``ll`` prefers ``yaw`` to the opposite direction (nats)."""
+    return _ll_at(ll, grid, yaw) - _ll_at(ll, grid, (yaw + 180.0) % 360.0)
+
+
+def p_opposite(p: np.ndarray, grid: np.ndarray, yaw: float, half: float = FLIP_HALF_DEG) -> float:
+    """Posterior mass within ``half`` deg of the direction opposite ``yaw``."""
+    return float(p[angdiff(grid, (yaw + 180.0) % 360.0) <= half].sum())
+
+
+def calibrated(e: Evidence, grid: np.ndarray, rel: Reliability, context: dict | None = None) -> Evidence:
+    """``e`` with its yaw likelihood calibrated by its reliability (a copy).
+
+    A module with components (E4) is the sum of its calibrated components; a component
+    marked unused is left out. Priors (E1) are calibrated inside their module and pass
+    through. A module may widen its own systematic error for this camera
+    (``params['systematic_sd_deg']``; E7 when its lens check fails)."""
+    if not e.available or e.ll_yaw is None or e.is_prior:
         return e
-    # a module may widen its own systematic error for this camera (E7: lens-sensitive match)
-    sd = max(SYSTEMATIC_SD[e.name], float(e.params.get("systematic_sd_deg", 0.0)))
-    return replace(e, ll_yaw=smooth_ll(e.ll_yaw, grid, sd))
+    ctx = context or {}
+    used = {}
+    if e.components:
+        total = None
+        for c, ll in e.components.items():
+            key = f"{e.name}.{c}"
+            p = rel.curve(key, context_bin(key, ctx))
+            cal = p.apply(ll, grid)
+            used[c] = {"bin": context_bin(key, ctx), "use": p.use, "tau": p.tau, "sd": p.sd, "eps": p.eps, "n": p.n}
+            if cal is not None:
+                total = cal if total is None else total + cal
+        ll_out = total
+    else:
+        b = context_bin(e.name, ctx)
+        p = rel.curve(e.name, b)
+        own = float(e.params.get("systematic_sd_deg", 0.0))
+        if own > p.sd:
+            p = replace(p, sd=own)
+        ll_out = p.apply(e.ll_yaw, grid)
+        used = {"bin": b, "use": p.use, "tau": p.tau, "sd": p.sd, "eps": p.eps, "n": p.n}
+    out = replace(e, ll_yaw=ll_out, params={**e.params, "reliability": used})
+    if ll_out is None:
+        out = replace(out, note=e.note + " (not used: reliability)")
+    return out
 
 
 @dataclass
@@ -62,7 +109,8 @@ class Estimate:
     posterior: np.ndarray
     modules: dict = field(default_factory=dict)
     flags: list = field(default_factory=list)
-    evidence: list = field(default_factory=list)     # as fused: systematic errors applied, calibration last
+    evidence: list = field(default_factory=list)     # as fused (calibrated curves), calibration last
+    p_flip: float = float("nan")                     # posterior mass near the opposite direction
 
     def to_dict(self) -> dict:
         return {
@@ -70,6 +118,7 @@ class Estimate:
             "azimuth_ci68_deg": [round(x, 1) for x in self.yaw_ci68],
             "azimuth_ci95_deg": [round(x, 1) for x in self.yaw_ci95],
             "azimuth_sd_deg": round(self.yaw_sd, 2),
+            "p_opposite_direction": round(self.p_flip, 3),
             "elevation_deg": round(self.pitch, 2),
             "elevation_sd_deg": round(self.pitch_sd, 2),
             "roll_deg": round(self.roll, 2),
@@ -83,11 +132,14 @@ class Estimate:
 
 
 def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
-         prior: GeometryPrior, use_prior: bool = True) -> Estimate:
+         prior: GeometryPrior, use_prior: bool = True, reliability: Reliability | None = None,
+         context: dict | None = None) -> Estimate:
     """Combine the evidence modules and the sun/glint calibration. The inputs are not modified;
-    the likelihoods actually summed are returned in ``Estimate.evidence``."""
-    evidence = [with_systematic_error(e, grid) for e in evidence]
-    calibrated = calib is not None and calib.accepted
+    the likelihoods actually summed are returned in ``Estimate.evidence``. ``context`` holds
+    the epoch's scene features, which choose each module's reliability bin."""
+    rel = reliability or load()
+    evidence = [calibrated(e, grid, rel, context) for e in evidence]
+    is_cal = calib is not None and calib.accepted
     cal_ev = None if calib is None else calib.evidence(grid)
     data_ev = [e for e in evidence if e.available and e.ll_yaw is not None and not e.is_prior]
     prior_ev = [e for e in evidence if e.available and e.ll_yaw is not None and e.is_prior]
@@ -101,7 +153,7 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
             ll += e.ll_yaw - np.nanmax(e.ll_yaw)
 
     flags: list[str] = []
-    if calibrated:
+    if is_cal:
         stat_peak = grid[int(np.argmax(ll_data_only))] if data_ev else None
         if stat_peak is not None and information(ll_data_only) > INFO_MIN and \
                 _ll_at(ll_data_only, grid, calib.camera.yaw) < -2 * AGREE_NATS:
@@ -122,29 +174,43 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
     yaw = circ_mean(grid[win], p[win])
     lo68, hi68, hw68 = credible_arc(grid, p, 0.68)
     lo95, hi95, hw95 = credible_arc(grid, p, 0.95)
+    pf = p_opposite(p, grid, yaw)
 
-    # per-module agreement
+    # per-module agreement, on the axis and on the sense
     modules = {}
-    informative_agree = 0
+    informative_agree, sense_for, sense_against = 0, 0, []
     for e in evidence:
         s = e.summary(grid)
         if "peak_yaw_deg" in s:
             s["diff_from_final_deg"] = float(angdiff(s["peak_yaw_deg"], yaw))
             s["loglik_at_result"] = _ll_at(e.ll_yaw, grid, yaw)
             s["agrees"] = s["loglik_at_result"] >= -AGREE_NATS
-            if not e.is_prior and s.get("information_nats", 0) > INFO_MIN:
+            if not e.axial:
+                s["sense_margin_nats"] = sense_margin(e.ll_yaw, grid, yaw)
+            informative = s.get("information_nats", 0) > INFO_MIN
+            if e.is_prior:
+                if use_prior and s.get("sense_margin_nats", 0) <= -SENSE_NATS:
+                    flags.append(f"{e.name} favours the opposite direction ({(yaw + 180) % 360:.0f} deg)")
+            elif informative:
                 if s["agrees"]:
                     informative_agree += 1
                 else:
                     flags.append(f"{e.name} disfavours the result (peak {s['peak_yaw_deg']:.0f} deg, "
                                  f"log-lik {s['loglik_at_result']:.1f})")
+                if not e.axial:
+                    if s["sense_margin_nats"] >= SENSE_NATS:
+                        sense_for += 1
+                    elif s["sense_margin_nats"] <= -SENSE_NATS:
+                        sense_against.append(e.name)
         modules[e.name] = s
+    for name in sense_against:
+        flags.append(f"{name} favours the opposite direction ({(yaw + 180) % 360:.0f} deg)")
     if cal_ev is not None:
         modules[cal_ev.name] = cal_ev.summary(grid)
         evidence.append(cal_ev)
 
     width95 = (hi95 - lo95) % 360 + (grid[1] - grid[0])
-    if calibrated:
+    if is_cal:
         conf = "A"
         nm = calib.null_max_inliers
         if nm and calib.n_inliers < 2 * nm and informative_agree == 0:
@@ -152,13 +218,18 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
             conf = "B"
             flags.append(f"sun/glint calibration marginal ({calib.n_inliers} inliers vs null {nm}) and "
                          "uncorroborated; verify sun_track_overlay.png visually")
-    elif informative_agree >= 2 and width95 <= 120:
+    elif (informative_agree >= 2 and sense_for >= 1 and not sense_against and pf <= P_FLIP_MAX
+          and width95 <= 120):
         conf = "B"
     else:
         conf = "C"
-    if information(ll_data_only) < INFO_MIN and not calibrated:
+        # (no width test: a posterior split between the two senses is wide by construction)
+        if informative_agree >= 2 and (sense_for == 0 or pf > P_FLIP_MAX):
+            flags.append(f"axis supported but the direction is uncertain (p_opposite {pf:.2f}); "
+                         f"check whether the view is {(yaw + 180) % 360:.0f} deg")
+    if information(ll_data_only) < INFO_MIN and not is_cal:
         flags.append("image evidence weak; azimuth mainly from metadata prior" if prior_ev and use_prior
                      else "image evidence weak")
 
     return Estimate(yaw, (lo68, hi68), (lo95, hi95), hw68, pitch, float(psd), roll, float(rsd),
-                    hfov, float(hsd), conf, geo_src, p, modules, flags, evidence)
+                    hfov, float(hsd), conf, geo_src, p, modules, flags, evidence, pf)
