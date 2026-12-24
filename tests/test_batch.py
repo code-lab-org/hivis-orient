@@ -89,7 +89,7 @@ def test_run_batch_keeps_frames_when_asked_and_stops_on_low_disk(settings, monke
     assert any("free disk" in ln for ln in lines)
 
 
-def test_workers_get_scaled_throttles_and_no_progress_bars(settings, monkeypatch):
+def test_worker_settings_keep_the_throttle_and_have_no_progress_bars(settings, monkeypatch):
     import hivis_orient.pipeline as pipeline
     seen = []
     monkeypatch.setattr(pipeline, "analyze_camera", lambda c, s, **k: seen.append(s) or _fake_analyze(c, s))
@@ -97,6 +97,29 @@ def test_workers_get_scaled_throttles_and_no_progress_bars(settings, monkeypatch
     batch.run_batch(["good"], base, workers=1, echo=lambda *_: None)
     assert seen[0].throttle_scale == 2.0 and seen[0].progress is False
     assert base.progress is True                       # caller's settings untouched
+
+
+@pytest.mark.parametrize("asked, workers, each", [(1, 1, 8), (4, 4, 8), (8, 8, 4), (40, 32, 1)])
+def test_all_workers_together_keep_to_the_download_limit(settings, monkeypatch, asked, workers, each):
+    seen = []
+
+    class Pool(batch._InProcess):
+        def __init__(self, max_workers=1, mp_context=None, initializer=None, initargs=()):
+            super().__init__()
+            seen.append((max_workers, initargs))
+
+        def submit(self, fn, cam_id, s, opts):
+            seen.append(s)
+            return super().submit(lambda: {"camId": cam_id, "status": "ok"})
+
+    monkeypatch.setattr(batch, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(batch, "_InProcess", Pool)
+    batch.run_batch([f"c{i}" for i in range(50)], settings, workers=asked, min_free_gb=0, echo=lambda *_: None)
+    s = seen[1]
+    assert s.download_workers == each and workers * each <= batch.MAX_BATCH_DOWNLOADS
+    assert s.throttle_scale == settings.throttle_scale and 1 <= s.cpu_workers <= settings.cpu_workers
+    if workers > 1:
+        assert seen[0][0] == workers and isinstance(seen[0][1][1], batch.Pacer)
 
 
 def test_cameras_without_usable_frames_are_not_failures(settings, monkeypatch):

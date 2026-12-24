@@ -98,15 +98,15 @@ class NimsClient:
 
     def list_files_range(self, cam_id: str, start: pd.Timestamp, end: pd.Timestamp,
                          limit: int = 50000) -> list[str]:
-        """Every filename in [start, end), listed one calendar month (UTC) at a time.
+        """Every filename in [start, end), listed one calendar quarter (UTC) at a time.
 
-        A few month-long requests replace one request per sampled day (the keyless NIMS limit
-        is 2000 requests an hour); month-aligned windows keep the cache keys stable between
-        runs, so closed months are never requested twice. A window that reaches ``limit`` is
+        A few quarter-long requests replace one request per sampled day (the keyless NIMS limit
+        is 2000 requests an hour); quarter-aligned windows keep the cache keys stable between
+        runs, so closed quarters are never requested twice. A window that reaches ``limit`` is
         split in half until it does not."""
         start, end = pd.Timestamp(start).tz_convert("UTC"), pd.Timestamp(end).tz_convert("UTC")
-        edges = list(pd.date_range(start.tz_localize(None).to_period("M").to_timestamp(), end.tz_localize(None),
-                                   freq="MS", tz="UTC")) + [end]
+        edges = list(pd.date_range(start.tz_localize(None).to_period("Q").to_timestamp(), end.tz_localize(None),
+                                   freq="QS", tz="UTC")) + [end]
         out: list[str] = []
         todo = [(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
         while todo:

@@ -7,13 +7,15 @@ interrupted
 batch resumes where it stopped. After a camera finishes, its downloaded frames are deleted
 unless ``keep_images``: the frame manifest is kept, so a later rerun downloads the same
 frames again. New cameras are not started while free disk space is below ``min_free_gb``.
-Request throttles are multiplied by the number of workers, so the batch as a whole sends
-requests no faster than a single run does.
+The workers share one set of request slots per host (api.http.Pacer), so the batch as a whole
+sends API requests no faster than a single run does, and a worker can use the slots that the
+others leave idle. S3 image downloads are limited to MAX_BATCH_DOWNLOADS threads in total.
 """
 from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
 import os
 import shutil
 import time
@@ -25,11 +27,13 @@ from pathlib import Path
 import pandas as pd
 
 from . import __version__
+from .api.http import Pacer, use_pacer
 from .config import Settings
 
 log = logging.getLogger(__name__)
 
 STATUS_FILE = "_status.json"
+MAX_BATCH_DOWNLOADS = 32      # S3 download threads of all workers together; also the most workers
 PTZ_PATTERN = r"\bPTZ\b|pan tilt|trail cam"
 # rough per-camera costs measured on the pilot (720p frames, plots on)
 EST_IMAGES_MB, EST_DEM_MB, EST_OUTPUT_MB, EST_CPU_MIN = 33.0, 17.0, 2.5, 1.0
@@ -94,7 +98,8 @@ def _echo(*args) -> None:
     print(*args, flush=True)      # progress must reach a redirected log as it happens
 
 
-def _worker_init(threads: int) -> None:
+def _worker_init(threads: int, pacer: Pacer | None = None) -> None:
+    use_pacer(pacer)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     for h in logging.getLogger().handlers:   # the console gets warnings; run.log gets INFO
         h.setLevel(logging.WARNING)
@@ -212,11 +217,12 @@ def run_batch(cam_ids: list[str], settings: Settings, workers: int = 4, opts: Ba
     if not todo:
         return collect_status(settings)
 
-    workers = max(1, min(workers, len(todo)))
-    # the batch as a whole keeps to the single-run request rates
-    settings = replace(settings, throttle_scale=settings.throttle_scale * workers, progress=False,
-                       download_workers=max(2, settings.download_workers // workers))
+    if workers > MAX_BATCH_DOWNLOADS:
+        echo(f"limiting {workers} workers to {MAX_BATCH_DOWNLOADS}")
+    workers = max(1, min(workers, len(todo), MAX_BATCH_DOWNLOADS))
     threads = max(1, (os.cpu_count() or 2) // workers)
+    settings = replace(settings, progress=False, cpu_workers=min(settings.cpu_workers, threads),
+                       download_workers=min(settings.download_workers, MAX_BATCH_DOWNLOADS // workers))
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(var, str(threads))   # inherited by the spawned workers
 
@@ -224,7 +230,9 @@ def run_batch(cam_ids: list[str], settings: Settings, workers: int = 4, opts: Ba
     queue = list(todo)
     running: dict = {}
     stopped_for_disk = False
-    pool = (ProcessPoolExecutor(max_workers=workers, initializer=_worker_init, initargs=(threads,))
+    ctx = multiprocessing.get_context()
+    pool = (ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_worker_init,
+                                initargs=(threads, Pacer(ctx)))
             if workers > 1 else _InProcess())
     with pool as ex:
         try:

@@ -71,7 +71,7 @@ def sampling_window(cam: dict, settings: Settings) -> tuple[pd.Timestamp, pd.Tim
 
 
 def _listing(nims: NimsClient, cam_id: str, start: pd.Timestamp, end: pd.Timestamp):
-    """All filenames of the window (a few month-long, mostly cached requests), sorted by time."""
+    """All filenames of the window (a few quarter-long, mostly cached requests), sorted by time."""
     listed = nims.list_files_range(cam_id, start - pd.Timedelta(days=1), end + pd.Timedelta(days=2))
     ftimes = pd.DatetimeIndex([filename_time(f) for f in listed], tz="UTC")
     order = np.argsort(ftimes.asi8)

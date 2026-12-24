@@ -24,6 +24,8 @@ conda install -c conda-forge "pytorch=*=cpu*" torchvision
 pip install transformers "geocalib @ git+https://github.com/cvg/GeoCalib.git"
 ```
 
+SegFormer and GeoCalib run on an NVIDIA GPU when the installed PyTorch is a CUDA build, otherwise on the CPU. `HIVIS_DEVICE=cpu` forces the CPU. The GPU path has not been tested yet. Each batch worker loads its own copy of the models, so watch GPU memory with many workers: if SegFormer runs out, the camera falls back to the heuristic sky mask (`run.segmentation` in `orientation.json` then says `heuristic`).
+
 In a conda environment on Windows, install PyTorch from **conda-forge**, not pip. The pip wheel conflicts with conda-forge's OpenMP/MKL DLLs (`DLL load failed while importing _C`). A plain venv doesn't have this problem. The `dl` extra is optional: without it, the pipeline still runs, falling back to a heuristic sky mask, a vertical-vanishing-point gravity estimate and default priors.
 
 ## Usage
@@ -55,7 +57,7 @@ hivis-orient batch --states AK,HI --limit 20 --workers 2       # a random subset
 ```
 
 - **Selection.** Without `--cams`, `batch` takes every *eligible* camera in the catalog: newest image at most `--active-days` (30) old, located, not hidden, and not pan-tilt-zoom (a moving view has no fixed orientation). `--min-history-days`, `--states` and `--limit` narrow it.
-- **Workers.** Each camera runs in one of `--workers` processes, and models load once per process. `--workers 1` runs in the main process. Request intervals are multiplied by the number of workers and S3 download threads are divided among them, so the batch as a whole sends requests no faster than a single run.
+- **Workers.** Each camera runs in one of `--workers` processes, and models load once per process. `--workers 1` runs in the main process. The workers share one set of request slots per API host, so the batch as a whole sends API requests no faster than a single run, and a worker can use the slots the others leave idle. S3 image downloads use up to 8 threads per worker and at most 32 in total, which also limits `--workers` to 32.
 - **Resuming.** Each camera writes `<output>/<camId>/_status.json` and a `run.log`. The status is `ok`, `no_data` or `failed`, with a note or the error, the duration and the package version. `no_data` means no frames could be sampled, for example from a camera that uploads only one image a day (sampling needs at least two daylight frames on a clear day). A rerun skips `ok` and `no_data` cameras; `--force` reruns them and `--retry-failed` reruns failures. `batch_status.csv` and `summary.csv` are rewritten at the end, also after Ctrl-C.
 - **Disk.** A camera's downloaded frames are deleted once it finishes (`--keep-images` keeps them). The frame manifest stays, so a rerun fetches the same frames. DEM grids and map tiles are kept. No new camera starts while free space on the data drive is below `--min-free-gb` (20).
 
@@ -69,7 +71,7 @@ Global options:
 
 `analyze`, `run` and `batch` also take `--no-resample` (no targeted re-sampling, see Calibration) and `--reviewed-positions` (use reviewed camera positions, see Fusion).
 
-Without a key, NIMS allows 2,000 requests per hour per IP address and answers `429 OVER_RATE_LIMIT` beyond that. The pipeline therefore spaces keyless NIMS requests at least 1.9 s apart in aggregate (multiplied by the worker count, per worker), and it lists a camera's frames one calendar month at a time instead of one day at a time. That is about 13 listing requests per camera instead of about 65. A month that hits the listing limit is split in half until it fits. Closed months are cached.
+Without a key, NIMS allows 2,000 requests per hour per IP address and answers `429 OVER_RATE_LIMIT` beyond that. The pipeline therefore spaces keyless NIMS requests at least 1.9 s apart in aggregate over all batch workers, and it lists a camera's frames one calendar quarter at a time instead of one day at a time. That is about 5 listing requests per camera instead of about 65. A quarter that hits the listing limit is split in half until it fits. Closed quarters are cached.
 
 The optional `WATERDATA_API_KEY` environment variable takes your own api.data.gov key, which has a higher limit; NIMS requests are then spaced 0.25 s apart. The pipeline works without one.
 
@@ -269,6 +271,7 @@ The tests cover:
 - the roll bound under a measured roll prior
 - camera height: synthetic shorelines, the gauge water level, lidar water carving, and the far-shoreline label; NWIS parsing and datum shifts; the TAT-C export
 - the horizon check on a synthetic plain, and its yaw-free pitch bounds catching too steep and too shallow priors
+- the parallel and pruned per-frame stages against plain reference versions, and the request pacing and download limit shared by batch workers
 - the reliability calibration (outlier share bounds a confident curve; unused components left out; E7's own widening kept), the exact axial symmetry of E5, class B needing a direction cue and failing on a contradicting one, the GeoCalib correction, pitch truncation, E1 directive mixtures, which rejected fits ask for re-sampling, the day selection of targeted re-sampling, fitting the table from synthetic known yaws (outlier share recovered, noise rejected, the wrong shadow sign turned off), and reviewed and co-located positions
 - E7: yaw recovery from a synthetic mountain skyline (with unknown pitch, roll, HFOV and distortion, and with a tree line), ambiguity on a periodic horizon, the lens check (passes a sharp mountain skyline, flags a smooth bluff), the overlay-aware skyline extraction, and DEM ray marching with grid convergence
 

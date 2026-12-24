@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
@@ -28,6 +27,7 @@ from .geometry.circular import angdiff
 from .ingest.cache import read_rgb, to_gray
 from .ingest.epochs import detect_epochs
 from .ingest.sampler import append_to_manifest, fetch_camera, summarize_manifest, targeted_frames
+from .parallel import pmap
 from .preprocess.masks import Masks, overlay_mask, resize_mask, static_saturation
 from .preprocess.segment import segment_sky_water
 from .preprocess.shading import compute_shading
@@ -50,9 +50,8 @@ EPOCH_FILES = ("orientation.json", "yaw_evidence.png", "sun_track_overlay.png", 
                "skyline_match.png", "fov_map.png", "masks.png", "sun_glint_inliers.csv", "likelihoods.npz")
 
 
-def _load_frames(paths: list[str], width: int, workers: int = 8):
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        return list(ex.map(lambda p: read_rgb(p, width), paths))
+def _load_frames(paths: list[str], width: int, workers: int | None = None):
+    return pmap(lambda p: read_rgb(p, width), paths, workers)
 
 
 def _native_size(path: str) -> tuple[int, int] | None:
@@ -122,7 +121,7 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
         sizes[d] = _native_size(g["path"].iloc[len(g) // 2])
     man["native_size"] = man["date_local"].map(sizes)
     man = man[man["native_size"].notna()].reset_index(drop=True)
-    imgs = _load_frames(man["path"].tolist(), settings.analysis_width, settings.download_workers)
+    imgs = _load_frames(man["path"].tolist(), settings.analysis_width, settings.cpu_workers)
     ok = [i for i, im in enumerate(imgs) if im is not None]
     man = man.iloc[ok].reset_index(drop=True)
     imgs = [imgs[i] for i in ok]
@@ -140,7 +139,7 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
             sub, sub_imgs = sub.iloc[keep].reset_index(drop=True), [sub_imgs[i] for i in keep]
         rgb_all = np.stack(sub_imgs)
         gray_all = np.stack([to_gray(im) for im in sub_imgs])
-        ov = overlay_mask(gray_all)
+        ov = overlay_mask(gray_all, settings.cpu_workers)
 
         # ---- view epochs from per-day medians -----------------------------------
         day_meds = {}
@@ -215,7 +214,8 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
                       water=resize_mask(water_n, w, h) & ~overlay,
                       seg_source=seg_src)
     lit = ctx.clear & (frames["sun_el"].to_numpy() > 15)
-    ctx.shading = compute_shading(rgb, ctx.masks.ground, lit, groups=frames["date_local"].astype(str).to_numpy())
+    ctx.shading = compute_shading(rgb, ctx.masks.ground, lit, groups=frames["date_local"].astype(str).to_numpy(),
+                                  workers=settings.cpu_workers)
 
     # ---- evidence ------------------------------------------------------------------
     e6, prior = gravity.run(ctx)

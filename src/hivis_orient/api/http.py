@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import threading
 import time
 from pathlib import Path
@@ -13,7 +14,41 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from ..config import USER_AGENT
+from ..config import (NIMS_BASE, NLDI_BASE, OPEN_METEO_ARCHIVE, THREEDEP_EXPORT, USER_AGENT,
+                      USGS_IMAGERY_TILES)
+
+
+class Pacer:
+    """Request slots per host shared by several processes, so that together they keep to the
+    rate of one, and a worker can use the slots the others leave idle.
+
+    Pass it to the workers when they start (it holds a lock and shared memory) and install it
+    there with :func:`use_pacer`. Hosts not listed share one slot, which can only slow them."""
+
+    HOSTS = tuple(urlparse(u).netloc for u in (NIMS_BASE, NLDI_BASE, OPEN_METEO_ARCHIVE, THREEDEP_EXPORT,
+                                               USGS_IMAGERY_TILES))
+
+    def __init__(self, ctx=None):
+        ctx = ctx or multiprocessing.get_context()
+        self._lock = ctx.Lock()
+        self._last = ctx.Array("d", len(self.HOSTS) + 1, lock=False)
+
+    def reserve(self, host: str, interval: float) -> float:
+        """Take the host's next slot; returns the seconds to wait for it."""
+        i = self.HOSTS.index(host) if host in self.HOSTS else len(self.HOSTS)
+        with self._lock:
+            now = time.monotonic()       # the same clock in every process of the machine
+            self._last[i] = slot = max(now, self._last[i] + interval)
+        return slot - now
+
+
+_pacer: Pacer | None = None
+
+
+def use_pacer(pacer: Pacer | None) -> None:
+    """Pace every :class:`Http` of this process with ``pacer`` (None: each on its own)."""
+    global _pacer
+    _pacer = pacer
 
 
 class Http:
@@ -40,10 +75,13 @@ class Http:
         interval = self._min_interval.get(host, self._default_interval)
         if interval <= 0:
             return
-        with self._lock:
-            now = time.monotonic()
-            wait = self._last.get(host, 0.0) + interval - now
-            self._last[host] = max(now, self._last.get(host, 0.0) + interval)
+        if _pacer is not None:
+            wait = _pacer.reserve(host, interval)
+        else:
+            with self._lock:
+                now = time.monotonic()
+                wait = self._last.get(host, 0.0) + interval - now
+                self._last[host] = max(now, self._last.get(host, 0.0) + interval)
         if wait > 0:
             time.sleep(wait)
 

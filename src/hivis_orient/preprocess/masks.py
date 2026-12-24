@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from ..ingest.cache import min_channel
+from ..parallel import pmap
 
 
 def resize_mask(m: np.ndarray, w: int, h: int) -> np.ndarray:
@@ -35,7 +36,7 @@ class Masks:
                      seg_source=self.seg_source)
 
 
-def overlay_mask(gray_stack: np.ndarray) -> np.ndarray:
+def overlay_mask(gray_stack: np.ndarray, workers: int | None = None) -> np.ndarray:
     """Overlay text (top-left) and USGS logo (top-right).
 
     Combines fixed boxes that cover the NIMS overlay layout with a data-driven term:
@@ -47,12 +48,18 @@ def overlay_mask(gray_stack: np.ndarray) -> np.ndarray:
     m[: int(0.11 * h), : int(0.42 * w)] = True      # station / date text block
     m[: int(0.08 * h), int(0.86 * w):] = True       # logo
     if n >= 5:
-        sd = gray_stack.astype(np.float32).std(axis=0)
-        med = np.median(gray_stack, axis=0)
         band = np.zeros_like(m)
         band[: int(0.2 * h)] = True          # text / logo at the top (most cameras)
         band[int(0.85 * h):] = True          # caption bar at the bottom (some cameras)
-        const = (sd < 4.0) & ((med > 225) | (med < 25)) & band
+
+        def constant(row: int) -> np.ndarray:
+            g = gray_stack[:, row]
+            med = np.median(g, axis=0)
+            return (g.astype(np.float32).std(axis=0) < 4.0) & ((med > 225) | (med < 25))
+
+        const = np.zeros_like(m)
+        rows = np.flatnonzero(band[:, 0])
+        const[rows] = pmap(constant, rows, workers)
         const = cv2.dilate(const.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
         m |= const
         # a solid caption bar: rows that are mostly constant graphics -> mask the full rows

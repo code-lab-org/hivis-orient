@@ -28,6 +28,7 @@ import numpy as np
 
 from ..fusion.reliability import aspect_class, for_settings
 from ..geometry.camera import focal_from_hfov, gravity_from_vertical_vp, hfov_from_focal, vp_sin_error
+from ..parallel import torch_device
 from ..preprocess.masks import resize_mask
 from .base import Context, Evidence, GeometryPrior
 
@@ -46,7 +47,7 @@ def _import_geocalib():
 
 @lru_cache(maxsize=1)
 def _geocalib():
-    return _import_geocalib().GeoCalib()
+    return _import_geocalib().GeoCalib().to(torch_device())
 
 
 @lru_cache(maxsize=1)
@@ -66,21 +67,21 @@ def run_geocalib(rgb: np.ndarray) -> dict:
     model = _geocalib()
     img = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
     with torch.no_grad():
-        res = model.calibrate(img)
+        res = model.calibrate(img.to(torch_device()))
     cam, grav = res["camera"], res["gravity"]
     roll, pitch = [float(np.degrees(v)) for v in grav.rp.reshape(-1, 2)[0].tolist()]
     f = float(cam.f.reshape(-1)[0]) if cam.f.numel() == 1 else float(cam.f.reshape(-1)[0])
     h, w = rgb.shape[:2]
-    vfov = float(np.degrees(cam.vfov.reshape(-1)[0]))
+    vfov = float(np.degrees(cam.vfov.reshape(-1)[0].cpu()))
     out = {
         # Converted with the empirically determined signs below.
         "pitch": GEOCALIB_PITCH_SIGN * pitch,
         "roll": GEOCALIB_ROLL_SIGN * roll,
         "hfov": hfov_from_focal(f, w),
         "vfov": vfov,
-        "pitch_sd": float(np.degrees(res["pitch_uncertainty"].reshape(-1)[0])),
-        "roll_sd": float(np.degrees(res["roll_uncertainty"].reshape(-1)[0])),
-        "vfov_sd": float(np.degrees(res["vfov_uncertainty"].reshape(-1)[0])),
+        "pitch_sd": float(np.degrees(res["pitch_uncertainty"].reshape(-1)[0].cpu())),
+        "roll_sd": float(np.degrees(res["roll_uncertainty"].reshape(-1)[0].cpu())),
+        "vfov_sd": float(np.degrees(res["vfov_uncertainty"].reshape(-1)[0].cpu())),
     }
     # convert vfov sd to hfov sd (small-angle, same focal)
     out["hfov_sd"] = out["vfov_sd"] * out["hfov"] / max(out["vfov"], 1e-6)

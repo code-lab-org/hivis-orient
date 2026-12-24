@@ -12,6 +12,8 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
+from ..parallel import torch_device
+
 log = logging.getLogger(__name__)
 
 SEGFORMER_ID = "nvidia/segformer-b2-finetuned-ade-512-512"
@@ -21,10 +23,9 @@ WATER_LABELS = {"water", "sea", "river", "lake", "swimming pool", "waterfall", "
 
 @lru_cache(maxsize=1)
 def _segformer():
-    import torch  # noqa: F401
     from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
     proc = AutoImageProcessor.from_pretrained(SEGFORMER_ID)
-    model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_ID).eval()
+    model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_ID).eval().to(torch_device())
     return proc, model
 
 
@@ -41,7 +42,7 @@ def segformer_labels(rgb: np.ndarray) -> tuple[np.ndarray, dict[int, str]]:
     import torch
     proc, model = _segformer()
     with torch.no_grad():
-        inputs = proc(images=rgb, return_tensors="pt")
+        inputs = proc(images=rgb, return_tensors="pt").to(model.device)
         logits = model(**inputs).logits
         up = torch.nn.functional.interpolate(logits, size=rgb.shape[:2], mode="bilinear", align_corners=False)
         lab = up.argmax(dim=1)[0].cpu().numpy()
