@@ -101,6 +101,56 @@ def test_predict_water_matches_brute_force():
                 assert got[iz, ih, i] == want, (iz, ih, i)
 
 
+def _reference_score(sc: wh._Scorer, pose, zws, Hs):
+    """The scorer written out from the predicted masks: one mask per water level and height."""
+    from scipy.ndimage import maximum_filter
+    h, w = sc.rays.shape
+    prof = wh.ray_profiles(sc.rays, sc.terr, *pose, steps=sc.steps)
+    pred = wh.predict_water(prof, sc.steps, sc.rays.tan_dep, zws, Hs)
+    iou = (pred & sc.obs).sum(-1) / np.maximum((pred | sc.obs).sum(-1), 1)
+    img = np.zeros(pred.shape[:2] + (h * w,), bool)
+    img[..., sc.rays.idx] = pred
+    b = wh._boundary(img.reshape(pred.shape[:2] + (h, w)), sc.dom)
+    prec = (b & sc.near_obs).sum((-1, -2)) / np.maximum(b.sum((-1, -2)), 1)
+    k = 2 * sc.tol + 1
+    rec = (maximum_filter(b, size=(1, 1, k, k)) & sc.b_obs).sum((-1, -2)) / max(sc.n_shore, 1)
+    f = np.where(prec + rec > 0, 2 * prec * rec / np.maximum(prec + rec, 1e-12), 0.0)
+    score = f * iou - wh.PRIOR_WEIGHT * 0.5 * ((pose[0] ** 2 + pose[1] ** 2) / wh.PRIOR_SD_M ** 2)
+    g = float(sc.terr.dems[0].sample(np.array([sc.terr.x0 + pose[0]]), np.array([sc.terr.y0 + pose[1]]))[0])
+    if np.isfinite(g):
+        score = np.where(np.asarray(zws)[:, None] + np.asarray(Hs)[None, :] < g - wh.UNDERGROUND_TOL, -1.0, score)
+    return score, iou, f
+
+
+def test_scorer_matches_the_predicted_masks():
+    """The lowest-visible-level shortcut gives exactly the scores of the full masks: rough
+    terrain with a gap, two DEM tiers, an uneven domain, and any number of threads."""
+    from scipy.ndimage import gaussian_filter
+    rng = np.random.default_rng(1)
+    z = gaussian_filter(rng.normal(size=(500, 500)), 8)
+    z = np.maximum(2.0 * z / z.std(), -1.0).astype(np.float32) + 1.0
+    z[300:340, 260:300] = np.nan
+    far = Dem(np.repeat(np.repeat(z[::6, ::6], 2, 0), 2, 1), -500.0, 500.0, 6.0, 32615)
+    terr = wh.Terrain([Dem(z, -250.0, 250.0, 1.0, 32615), far], [240.0, 1200.0], 0.0, 0.0, 1.5)
+    cam = Camera.from_hfov(130.0, -8.0, 2.0, 70.0, 720, 540)
+    valid = gaussian_filter(rng.normal(size=(90, 120)), 5) > -0.08
+    rays = wh.fit_rays(cam, valid)
+    obs = wh.predict_water(wh.ray_profiles(rays, terr, 1, 2, 0), wh.S_FINE, rays.tan_dep, [0.1], [8.0])[0, 0]
+    obs ^= rng.random(obs.size) < 0.01
+    grids = [(wh.ZW_OFFSETS, wh.H_GRID), (wh.ZW_FINE, np.array([7.3])), (np.zeros(3), np.array([9.0, 2.0, 2000.0]))]
+    informative = 0
+    for tol, workers in ((1, 1), (3, 4)):
+        sc = wh._Scorer(rays, terr, obs, tol, wh.S_FINE)
+        for zws, Hs in grids:
+            for pose in ((0.0, 0.0, 0.0), (-12.5, 7.0, 1.3), (30.0, -22.0, -4.0)):
+                got = sc(pose, zws, Hs, details=True, workers=workers)
+                want = _reference_score(sc, pose, zws, Hs)
+                for a, b in zip(got, want):
+                    np.testing.assert_array_equal(a, b)
+                informative += int((want[2] > 0.05).any())
+    assert informative > 6                       # the comparison is not between empty masks
+
+
 def test_gauge_level_bounds_the_water(monkeypatch):
     monkeypatch.setattr(wh, "N_CANDIDATES", 2)
     monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 10))
