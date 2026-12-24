@@ -375,6 +375,20 @@ def _figure(img, fit, terr, cam, lat, lon, title, path):
     plt.close(fig)
 
 
+def update_summary(path: Path, rows: list[dict]) -> None:
+    """Put the rows of the cameras just run into the summary, in place of any earlier rows of
+    those cameras. The rows of all other cameras are kept as they are in the file."""
+    if not rows:
+        return
+    new = pd.DataFrame(rows)
+    if path.exists():
+        old = pd.read_csv(path, dtype=str, keep_default_na=False)      # text: written back unchanged
+        old = old[~old["camId"].isin(new["camId"])]
+        if len(old):
+            new = pd.concat([old, new.astype(object)], ignore_index=True)
+    new.to_csv(path, index=False)
+
+
 def _init(threads: int):
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:
@@ -420,7 +434,6 @@ def main(argv=None) -> None:
         print(f"TAT-C table not found ({a.tatc_table}); heights use the 1 m DEM at the NIMS positions")
     jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out, catalog, table_datum,
              not a.no_gauge, not a.no_yaw_check) for c in cams]
-    rows = []
     with ProcessPoolExecutor(max_workers=a.workers, initializer=_init, initargs=(4,)) as ex:
         futs = {ex.submit(_run, j): j[0] for j in jobs}
         for k, f in enumerate(as_completed(futs), 1):
@@ -428,7 +441,6 @@ def main(argv=None) -> None:
                 got = f.result()
             except Exception as e:  # noqa: BLE001
                 got = [{"camId": futs[f], "available": False, "note": f"error: {e}"}]
-            rows += got
             for r in got:
                 print(f"[{k}/{len(jobs)}] {r['camId']} {r.get('epoch', '')}: "
                       f"tatc height {r.get('tatc_height')} [{r.get('tatc_height_lo')}, {r.get('tatc_height_hi')}] "
@@ -437,7 +449,7 @@ def main(argv=None) -> None:
                       f"IoU={r.get('iou')} water from {r.get('water_source')} "
                       f"(gauge {r.get('gauge_level_m')} +- {r.get('gauge_tol_m')}, vs lidar {r.get('gauge_vs_dem_m')}) "
                       f"{r.get('note')} ({r.get('seconds')} s)", flush=True)
-            pd.DataFrame(rows).to_csv(out / "height_summary.csv", index=False)
+            update_summary(out / "height_summary.csv", got)
 
 
 if __name__ == "__main__":
