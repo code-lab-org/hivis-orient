@@ -115,3 +115,136 @@ class NldiClient:
             nearest_lonlat=(float(nlon), float(nlat)),
             method=method,
         )
+
+
+# ---- fallback: NHD high-resolution flowlines (covers Alaska, which NHDPlus/NLDI does not) ----
+NHD_FLOWLINE_QUERY = "https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/6/query"
+NHD_RADIUS_M = 500.0
+NHD_WITH_DIGITIZED = 1          # flowdir: geometry is digitized in the direction of flow
+# words that name the kind of water body, not which one ("North Fork Anchor River" -> north, anchor)
+_GENERIC = {"river", "creek", "fork", "branch", "brook", "run", "stream", "slough", "bayou",
+            "canal", "ditch", "drain", "channel", "the", "of", "and", "lake", "reservoir", "inlet",
+            "outlet", "tributary", "wash", "arroyo", "kill", "spring", "springs"}
+LOCAL_SPAN_M = 75.0
+NAMED_EXTRA_M = 50.0            # an unnamed flowline this much nearer beats an unmatched named one
+_ABBR = {"st": "saint", "ste": "sainte", "mt": "mount", "ft": "fort", "r": "river", "cr": "creek",
+         "ck": "creek", "br": "branch", "trib": "tributary"}
+
+
+def _words(text: str) -> set[str]:
+    import re
+    return {_ABBR.get(w, w) for w in re.findall(r"[a-z0-9']+", (text or "").lower())}
+
+
+def name_score(gnis_name: str | None, text: str) -> int:
+    """Number of distinctive words of an NHD name found in ``text`` (0 unless all are)."""
+    core = _words(gnis_name or "") - _GENERIC
+    return len(core) if core and core <= _words(text) else 0
+
+
+def local_bearing(line: LineString, p: Point, span: float = LOCAL_SPAN_M) -> float:
+    """Bearing of ``line``'s own direction around the point nearest ``p``."""
+    s = line.project(p)
+    p0 = line.interpolate(max(0.0, s - span))
+    p1 = line.interpolate(min(line.length, s + span))
+    return bearing_of(p1.x - p0.x, p1.y - p0.y)
+
+
+def nhd_flow(features: list[dict], lat: float, lon: float, text: str = "") -> FlowInfo | None:
+    """Flow direction from NHD flowlines (ArcGIS JSON features with ``paths`` in lon/lat).
+
+    Only flowlines digitized with the flow are used. A river named in ``text`` (the camera's
+    name and description) is preferred to a nearer unnamed ditch or tributary; otherwise the
+    named river nearest the camera, unless an unnamed flowline is more than NAMED_EXTRA_M
+    nearer (small creeks are often unnamed in NHD). The chosen river's segments
+    are merged keeping their direction, so the bearing at the camera points downstream."""
+    enu = LocalENU(lat, lon)
+    p = Point(0.0, 0.0)
+    segs = []
+    for f in features:
+        a = f.get("attributes", {})
+        if a.get("flowdir") != NHD_WITH_DIGITIZED:
+            continue
+        for path in (f.get("geometry") or {}).get("paths", []):
+            if len(path) >= 2:
+                line = enu.line(path)
+                segs.append((a.get("gnis_name") or "", line, line.distance(p)))
+    if not segs:
+        return None
+    scores = {n: name_score(n, text) for n, _, _ in segs}
+    best = max(scores.values())
+    if best > 0:
+        pool = [s for s in segs if scores[s[0]] == best]
+        method = "nhd_hr_named"
+    elif any(n for n, _, _ in segs) and (min(s[2] for s in segs if s[0])
+                                         <= min(s[2] for s in segs) + NAMED_EXTRA_M):
+        pool = [s for s in segs if s[0]]
+        method = "nhd_hr_nearest_named"
+    else:
+        pool = segs
+        method = "nhd_hr_nearest"
+    name = min(pool, key=lambda s: s[2])[0]
+    lines = [ln for n, ln, _ in pool if n == name]
+    m = linemerge(lines, directed=True) if len(lines) > 1 else lines[0]
+    if isinstance(m, MultiLineString):
+        m = min(m.geoms, key=lambda g: g.distance(p))
+    nearest = m.interpolate(m.project(p))
+    nlon, nlat = enu.inv(nearest.x, nearest.y)
+    return FlowInfo(
+        downstream_bearing_deg=local_bearing(m, p),
+        distance_to_river_m=float(nearest.distance(p)),
+        bearing_to_river_deg=bearing_of(nearest.x, nearest.y),
+        nearest_lonlat=(float(nlon), float(nlat)),
+        method=f"{method}:{name}" if name else method,
+    )
+
+
+class NhdClient:
+    """NHD high-resolution flowlines near a point (The National Map, no key)."""
+
+    def __init__(self, settings: Settings, http: Http | None = None):
+        self.http = http or Http()
+        self.cache = JsonCache(settings.cache_dir)
+
+    def flowlines(self, lat: float, lon: float, radius_m: float = NHD_RADIUS_M) -> list[dict]:
+        params = {"geometry": f"{lon:.6f},{lat:.6f}", "geometryType": "esriGeometryPoint",
+                  "inSR": 4326, "distance": radius_m, "units": "esriSRUnit_Meter",
+                  "spatialRel": "esriSpatialRelIntersects", "outSR": 4326, "f": "json",
+                  "outFields": "gnis_name,flowdir,ftype,fcode", "returnGeometry": "true"}
+        key = f"nhd:{lat:.6f}:{lon:.6f}:{radius_m}"
+
+        def fetch():
+            d = self.http.get_json(NHD_FLOWLINE_QUERY, params=params)
+            if isinstance(d, dict) and d.get("error"):
+                raise RuntimeError(f"NHD query failed: {d['error']}")
+            return d
+        data = self.cache.get_or_fetch(key, fetch, max_age_s=180 * 86400)
+        return data.get("features", []) if isinstance(data, dict) else []
+
+    def flow_info(self, lat: float, lon: float, text: str = "") -> FlowInfo | None:
+        return nhd_flow(self.flowlines(lat, lon), lat, lon, text)
+
+
+def flow_info(cam, settings: Settings, http: Http | None = None, log=None) -> FlowInfo | None:
+    """NLDI flow at the camera's gauge, else NHD high-resolution flowlines near the camera."""
+    try:
+        lat, lon = float(cam["lat"]), float(cam["lng"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    if cam.get("nwisId"):
+        try:
+            fi = NldiClient(settings, http).flow_info(str(cam["nwisId"]), lat, lon)
+            if fi is not None:
+                return fi
+        except Exception as e:  # noqa: BLE001
+            if log:
+                log.warning("%s: NLDI lookup failed: %s", cam.get("camId"), e)
+    try:
+        text = f"{cam.get('camName') or ''} {cam.get('camDesc') or ''}"
+        return NhdClient(settings, http).flow_info(lat, lon, text)
+    except Exception as e:  # noqa: BLE001
+        if log:
+            log.warning("%s: NHD flowline lookup failed: %s", cam.get("camId"), e)
+        return None
