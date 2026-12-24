@@ -1,0 +1,165 @@
+"""Camera height above water from a synthetic channel."""
+import numpy as np
+
+from hivis_orient.api.dem import Dem
+from hivis_orient.evidence import water_height as wh
+from hivis_orient.geometry.camera import Camera
+
+
+def _channel_dem(half=400.0, res=1.0) -> Dem:
+    """A river 30 m wide running north-south 15-45 m east of the camera, water flattened at
+    z = 0, banks rising 0.4 m/m to a 3 m floodplain; a levee on the far side."""
+    n = int(2 * half / res)
+    xs = -half + (np.arange(n) + 0.5) * res
+    X = np.broadcast_to(xs[None, :], (n, n))
+    dist = np.maximum(np.maximum(15.0 - X, X - 45.0), 0.0)
+    z = np.minimum(3.0, 0.4 * dist)
+    z = z + np.where((X > 80) & (X < 90), 2.0, 0.0)
+    z = np.where(dist == 0, 0.0, z).astype(np.float32)
+    return Dem(z, -half, half, res, 32615)
+
+
+def _terrain() -> wh.Terrain:
+    return wh.Terrain([_channel_dem()], [395.0], 0.0, 0.0, 0.0)
+
+
+def _observed(cam: Camera, terr: wh.Terrain, H: float, dx=0.0, dy=0.0, width=240):
+    h = int(round(cam.height * width / cam.width))
+    valid = np.ones((h, width), bool)
+    rays = wh.fit_rays(cam, valid)
+    prof = wh.ray_profiles(rays, terr, dx, dy, 0.0)
+    pred = wh.predict_water(prof, wh.S_FINE, rays.tan_dep, [0.0], [H])[0, 0]
+    img = np.zeros(h * width, bool)
+    img[rays.idx] = pred
+    return img.reshape(h, width), valid
+
+
+def test_predict_water_occlusion_and_range():
+    terr = _terrain()
+    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    water, _ = _observed(cam, terr, 8.0)
+    assert 0.05 < water.mean() < 0.6
+    # nothing below the camera's own bank is water: the bottom rows see the near bank
+    assert not water[-5:].any()
+
+
+def test_fit_recovers_height_and_offset(monkeypatch):
+    # a smaller search than the default keeps the test fast
+    monkeypatch.setattr(wh, "N_CANDIDATES", 2)
+    monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 10))
+    monkeypatch.setattr(wh, "FINE_WIDTH", 160)
+    monkeypatch.setattr(wh, "NM_MAXFEV", 50)
+    terr = _terrain()
+    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    water, valid = _observed(cam, terr, 8.0, dx=-6.0, dy=4.0)
+    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.2, xy_radius=20.0)
+    assert fit.available and fit.iou > 0.9
+    # height, cross-channel offset and water level trade off along a ridge, so a ~10% error
+    # is expected even with perfect masks; the interval must reach the truth
+    assert abs(fit.H - 8.0) < 1.2
+    assert fit.H_lo - 0.5 <= 8.0 <= fit.H_hi + 0.5
+    assert abs(fit.dx + 6.0) < 5.0        # across the channel; along it (dy) is unconstrained
+    assert fit.note.startswith("fitted")
+    # the camera stands on the 3 m floodplain: 5 m above the ground under it
+    assert abs(fit.A - 5.0) < 1.2 and not fit.over_water
+    assert fit.A_lo - 0.5 <= 5.0 <= fit.A_hi + 0.5
+
+
+def test_no_water_in_view():
+    terr = _terrain()
+    cam = Camera.from_hfov(270.0, -15.0, 0.0, 80.0, 720, 480)   # looking away from the river
+    water, valid = _observed(cam, terr, 8.0)
+    fit = wh.fit_height(cam, water, valid, terr)
+    assert not fit.available and "too little water" in fit.note
+
+
+def test_predict_water_matches_brute_force():
+    """The running-maximum occlusion test equals marching each ray step by step."""
+    rng = np.random.default_rng(0)
+    steps = wh.S_COARSE
+    prof = rng.normal(0.0, 1.5, (40, len(steps))).astype(np.float32)
+    tan_dep = rng.uniform(0.02, 0.6, 40)
+    H = np.array([0.7, 2.0, 5.0])
+    got = wh.predict_water(prof, steps, tan_dep, [0.0, 0.5], H)
+    for iz, zw in enumerate([0.0, 0.5]):
+        for ih, h in enumerate(H):
+            for i in range(40):
+                want = False
+                s_hit = h / tan_dep[i]
+                for k, s in enumerate(steps):
+                    ray = zw + h - s * tan_dep[i]
+                    if ray <= zw:                   # reached the plane between steps k-1 and k
+                        if k == 0:
+                            z = prof[i, 0]
+                        else:
+                            w = (s_hit - steps[k - 1]) / (s - steps[k - 1])
+                            z = (1 - w) * prof[i, k - 1] + w * prof[i, k]
+                        want = bool(z <= zw)
+                        break
+                    if prof[i, k] >= ray:           # terrain above the ray first
+                        break
+                assert got[iz, ih, i] == want, (iz, ih, i)
+
+
+def test_gauge_level_bounds_the_water(monkeypatch):
+    monkeypatch.setattr(wh, "N_CANDIDATES", 2)
+    monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 10))
+    monkeypatch.setattr(wh, "FINE_WIDTH", 160)
+    monkeypatch.setattr(wh, "NM_MAXFEV", 50)
+    terr = _terrain()
+    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    water, valid = _observed(cam, terr, 8.0, dx=-6.0, dy=4.0)
+    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.2, xy_radius=20.0,
+                        water_level=(0.05, 0.15))
+    assert fit.available and fit.water_source == "gauge"
+    assert -0.1 - 1e-9 <= fit.z_w <= 0.2 + 1e-9
+    assert abs(fit.H - 8.0) < 1.2 and fit.H_lo - 0.5 <= 8.0 <= fit.H_hi + 0.5
+    assert fit.to_dict()["gauge_water_level_m"] == 0.05
+    assert not any("gauge water level" in f for f in fit.flags)    # agrees with the lidar
+
+
+def test_lidar_water_is_water_below_its_level():
+    """A gauge level below the lidar's flattened surface still sees the channel as water."""
+    terr = _terrain()
+    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    rays = wh.fit_rays(cam, np.ones((96, 144), bool))
+    flat = wh.predict_water(wh.ray_profiles(rays, terr, 0, 0, 0), wh.S_FINE, rays.tan_dep, [-0.5], [8.5])
+    assert not flat.any()                       # the flattened surface at 0 is above the plane
+    carved = wh.carve_water(terr, 0.0, -0.55)
+    assert carved.dems[0] is terr.dems[0]       # ground for the height above ground is unchanged
+    assert 0.02 < carved.water_frac[0] < 0.1    # the 30 m channel in an 800 m tile (not the floodplain)
+    got = wh.predict_water(wh.ray_profiles(rays, carved, 0, 0, 0), wh.S_FINE, rays.tan_dep, [-0.5], [8.5])
+    want = wh.predict_water(wh.ray_profiles(rays, terr, 0, 0, 0), wh.S_FINE, rays.tan_dep, [0.0], [8.0])
+    assert got.sum() > 0.8 * want.sum()
+
+
+def test_yaw_scan_flags_a_wrong_orientation():
+    terr = wh.carve_water(_terrain(), 0.0)
+    true = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    water, valid = _observed(true, terr, 8.0, width=wh.COARSE_WIDTH)
+    wrong = Camera(270.0, true.pitch, true.roll, true.f, true.width, true.height, true.k1)
+    rays = wh.fit_rays(wrong, valid)
+    sc = wh._Scorer(rays, terr, water.ravel()[rays.idx], 1, wh.S_COARSE)
+    out = wh._yaw_scan(sc, np.array([0.0]), wrong.yaw, 5.0, 20.0)
+    assert out["prefers_other"] and abs(out["best_yaw_deg"] - 90.0) <= 10.0
+    ok = wh._yaw_scan(sc.__class__(wh.fit_rays(true, valid), terr, water.ravel()[wh.fit_rays(true, valid).idx], 1,
+                                   wh.S_COARSE), np.array([0.0]), true.yaw, 5.0, 20.0)
+    assert not ok["prefers_other"]
+
+
+def test_far_shoreline_label(monkeypatch):
+    """Pitch sensitivity is reported; above FAR_SHORE_REL the height is not given as fitted."""
+    monkeypatch.setattr(wh, "N_CANDIDATES", 1)
+    monkeypatch.setattr(wh, "PROFILE_GRID", np.geomspace(2.0, 30.0, 6))
+    monkeypatch.setattr(wh, "FINE_WIDTH", 120)
+    monkeypatch.setattr(wh, "NM_MAXFEV", 30)
+    terr = _terrain()
+    cam = Camera.from_hfov(90.0, -15.0, 0.0, 80.0, 720, 480)
+    water, valid = _observed(cam, terr, 8.0)
+    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
+    assert np.isfinite(fit.pitch_sensitivity) and fit.pitch_sensitivity >= 0
+    assert "+0.50" in fit.pitch_check            # the pitch floor
+    assert not fit.note.startswith("far shoreline")   # a near channel constrains the height
+    monkeypatch.setattr(wh, "FAR_SHORE_M_PER_DEG", -1.0)    # the absolute test alone
+    fit = wh.fit_height(cam, water, valid, terr, yaw_sd=0.5, pitch_sd=0.1, xy_radius=10.0)
+    assert fit.note == "far shoreline only; height not constrained"
