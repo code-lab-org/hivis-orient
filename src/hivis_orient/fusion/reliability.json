@@ -1,0 +1,145 @@
+{
+ "source": "fitted",
+ "meta": {
+  "n_train_epochs": 327,
+  "truth_sources": [
+   "calibration"
+  ],
+  "n_cameras": 299,
+  "sources": [
+   "C:\\Users\\pgrogan1\\github\\hivis-meta\\outputs_cw"
+  ]
+ },
+ "geometry": {
+  "pitch_slope": 0.919,
+  "pitch_offset": -9.14,
+  "pitch_sd": 7.92,
+  "hfov_slope": 0.556,
+  "hfov_intercept": {
+   "16:9": 48.91,
+   "3:2": 64.18,
+   "4:3": 54.1
+  },
+  "hfov_sd": 14.64,
+  "roll_sd": 3.52,
+  "n": 327
+ },
+ "directives": {
+  "river_in_view": {
+   "sd": 10.0,
+   "eps": 0.02,
+   "n": 188
+  },
+  "stream": {
+   "sd": 10.0,
+   "eps": 0.05,
+   "n": 64
+  },
+  "cardinal": {
+   "sd": 45.0,
+   "eps": 0.02,
+   "n": 17
+  }
+ },
+ "curves": {
+  "E4_illumination_stats.glare": {
+   "*": {
+    "tau": 0.5,
+    "sd": 15.0,
+    "eps": 0.1,
+    "use": true,
+    "n": 191
+   },
+   "sky2-15%": {
+    "tau": 1.0,
+    "sd": 40.0,
+    "eps": 0.3,
+    "use": false,
+    "n": 105
+   },
+   "sky>15%": {
+    "tau": 1.0,
+    "sd": 15.0,
+    "eps": 0.1,
+    "use": true,
+    "n": 86
+   }
+  },
+  "E4_illumination_stats.shadow_pos": {
+   "*": {
+    "tau": 0.25,
+    "sd": 40.0,
+    "eps": 0.95,
+    "use": false,
+    "n": 327
+   },
+   "sky2-15%": {
+    "tau": 0.25,
+    "sd": 40.0,
+    "eps": 0.95,
+    "use": false,
+    "n": 108
+   },
+   "sky>15%": {
+    "tau": 2.0,
+    "sd": 8.0,
+    "eps": 0.95,
+    "use": false,
+    "n": 88
+   },
+   "sky<2%": {
+    "tau": 0.25,
+    "sd": 40.0,
+    "eps": 0.95,
+    "use": false,
+    "n": 131
+   }
+  },
+  "E4_illumination_stats.shadow_neg": {
+   "*": {
+    "tau": 0.5,
+    "sd": 25.0,
+    "eps": 0.45,
+    "use": true,
+    "n": 327
+   },
+   "sky2-15%": {
+    "tau": 0.5,
+    "sd": 15.0,
+    "eps": 0.3,
+    "use": true,
+    "n": 108
+   },
+   "sky>15%": {
+    "tau": 0.25,
+    "sd": 8.0,
+    "eps": 0.8,
+    "use": false,
+    "n": 88
+   },
+   "sky<2%": {
+    "tau": 1.0,
+    "sd": 40.0,
+    "eps": 0.3,
+    "use": true,
+    "n": 131
+   }
+  },
+  "E5_shadow_vp": {
+   "*": {
+    "tau": 2.0,
+    "sd": 3.0,
+    "eps": 0.3,
+    "use": true,
+    "n": 327
+   },
+   "seg>600": {
+    "tau": 2.0,
+    "sd": 3.0,
+    "eps": 0.3,
+    "use": true,
+    "n": 323
+   }
+  }
+ }
+}

@@ -48,9 +48,17 @@ class Evidence:
     diagnostics: dict[str, Any] = field(default_factory=dict)
     note: str = ""
     is_prior: bool = False
+    # A 180-degree-symmetric likelihood (E5: a shadow direction and its reverse share a
+    # vanishing point). It constrains the axis of view only, never which way along it.
+    axial: bool = False
+    # Named partial log-likelihoods (E4: glare and the two shadow signs), each weighted by
+    # its own reliability in the fusion; ll_yaw is then only their default combination.
+    components: dict[str, np.ndarray] = field(default_factory=dict)
 
     def summary(self, grid: np.ndarray) -> dict:
         d: dict[str, Any] = {"available": self.available, "note": self.note, "is_prior": self.is_prior}
+        if self.axial:
+            d["axial"] = True
         if self.ll_yaw is not None and np.isfinite(self.ll_yaw).any():
             d["peak_yaw_deg"] = float(grid[int(np.nanargmax(self.ll_yaw))])
             d["information_nats"] = information(self.ll_yaw)
@@ -72,6 +80,7 @@ class Context:
     flow: Any = None                # api.nldi.FlowInfo
     grid: np.ndarray = field(default_factory=lambda: yaw_grid(1.0))
     epoch_index: int = 0
+    reliability: Any = None         # fusion.reliability.Reliability (None: the packaged table)
 
     @property
     def size(self) -> tuple[int, int]:

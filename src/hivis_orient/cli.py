@@ -201,6 +201,49 @@ def cmd_validate(args, s: Settings):
                   f"median {gc['err'].median():.1f}")
 
 
+def _sources(args, s: Settings) -> list[Path]:
+    return [Path(x).resolve() for x in (args.source or [])] or [s.output_dir]
+
+
+def cmd_fit_reliability(args, s: Settings):
+    """Fit the reliability table from saved results (see hivis_orient.evaluate)."""
+    from .evaluate import fit_reliability, load_epochs, table_text
+    src = _sources(args, s)
+    epochs = load_epochs(src, use_reviews=args.with_reviews)
+    geom = load_epochs(src + [Path(x).resolve() for x in (args.geometry_source or [])], use_reviews=False,
+                       need_curves=False)
+    truth = ("calibration", "review") if args.with_reviews else ("calibration",)
+    rel = fit_reliability(epochs, geom, truth)
+    if not rel.curves and not rel.directives:
+        print(f"no epochs with saved curves and a known yaw under {', '.join(map(str, src))}")
+        return
+    from .fusion.reliability import DEFAULT_PATH
+    out = Path(args.out) if args.out else DEFAULT_PATH
+    rel.meta |= {"sources": [str(x) for x in src]}
+    rel.save(out)
+    print(table_text(rel))
+    print(f"-> {out}")
+
+
+def cmd_evaluate(args, s: Settings):
+    """Score the fusion with sun/glint calibrations hidden, against the earlier rules."""
+    from .evaluate import evaluate, load_epochs, report
+    from .fusion.reliability import load
+    src = _sources(args, s)
+    epochs = load_epochs(src, use_reviews=True)
+    rel = load(str(args.reliability_table)) if args.reliability_table else None
+    df = evaluate(epochs, rel, folds=args.folds, use_prior=not args.no_metadata_prior)
+    if df.empty:
+        print(f"no epochs with saved curves and a known yaw under {', '.join(map(str, src))}")
+        return
+    out = s.output_dir / "evaluation.csv"
+    df.to_csv(out, index=False)
+    how = "cross-validated, table refitted per fold" if rel is None else f"table {args.reliability_table}"
+    print(f"{len(df)} epochs ({how}; metadata prior {'off' if args.no_metadata_prior else 'on'})")
+    print(report(df))
+    print(f"\nper-epoch results -> {out}")
+
+
 def cmd_review(args, s: Settings):
     """Serve the review page for the results in --output-dir."""
     from .review_ui import serve
@@ -213,6 +256,7 @@ def main(argv=None):
     p.add_argument("--data-dir")
     p.add_argument("--output-dir")
     p.add_argument("--lookback-days", type=int)
+    p.add_argument("--reliability", help="reliability table (default: the packaged fusion/reliability.json)")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("catalog", help="download the camera list")
@@ -233,6 +277,10 @@ def main(argv=None):
             sp.add_argument("--no-plots", action="store_true")
             sp.add_argument("--no-dem", action="store_true",
                             help="skip E7 terrain-skyline matching (no 3DEP requests)")
+            sp.add_argument("--no-resample", action="store_true",
+                            help="no targeted re-sampling for sun/glint fits without a sun track")
+            sp.add_argument("--reviewed-positions", action="store_true",
+                            help="use reviewed camera positions (and co-located cameras')")
     sp = sub.add_parser("batch", help="resumable multi-process run (default: every eligible camera)")
     sp.add_argument("cam_ids", nargs="*")
     sp.add_argument("--cams", help="file with one camId per line (default: eligible catalog cameras)")
@@ -252,7 +300,22 @@ def main(argv=None):
     sp.add_argument("--no-metadata-prior", action="store_true")
     sp.add_argument("--no-plots", action="store_true")
     sp.add_argument("--no-dem", action="store_true", help="skip E7 terrain-skyline matching")
+    sp.add_argument("--no-resample", action="store_true", help="no targeted re-sampling for sun tracks")
+    sp.add_argument("--reviewed-positions", action="store_true",
+                    help="use reviewed camera positions (and co-located cameras')")
     sub.add_parser("summarize", help="collect outputs into summary.csv")
+    sp = sub.add_parser("fit-reliability", help="fit the fusion's reliability table from saved results")
+    sp.add_argument("--source", action="append", help="output directory with saved curves (repeatable; "
+                                                      "default --output-dir)")
+    sp.add_argument("--geometry-source", action="append",
+                    help="more output directories for the GeoCalib correction only (curves not needed)")
+    sp.add_argument("--with-reviews", action="store_true", help="also fit on reviewed azimuths")
+    sp.add_argument("--out", help="table to write (default: the packaged fusion/reliability.json)")
+    sp = sub.add_parser("evaluate", help="score the fusion with calibrations hidden (cross-validated)")
+    sp.add_argument("--source", action="append", help="output directory with saved curves (repeatable)")
+    sp.add_argument("--reliability-table", help="score this table as is (default: refit per fold)")
+    sp.add_argument("--folds", type=int, default=5)
+    sp.add_argument("--no-metadata-prior", action="store_true")
     sub.add_parser("validate", help="compare estimates with directions stated in camDesc")
     sp = sub.add_parser("review", help="open a local page to review the results and record reviews")
     sp.add_argument("--port", type=int, default=8765, help="0 picks a free port")
@@ -270,10 +333,17 @@ def main(argv=None):
         s.lookback_days = args.lookback_days
     if getattr(args, "no_dem", False):
         s.use_dem = False
+    if getattr(args, "no_resample", False):
+        s.resample_track = False
+    if getattr(args, "reviewed_positions", False):
+        s.reviewed_positions = True
+    if args.reliability:
+        s.reliability_path = Path(args.reliability).resolve()
     s.ensure()
     {"catalog": cmd_catalog, "pilot": cmd_pilot, "fetch": cmd_fetch, "analyze": cmd_analyze,
      "run": cmd_analyze, "batch": cmd_batch, "summarize": cmd_summarize,
-     "validate": cmd_validate, "review": cmd_review}[args.cmd](args, s)
+     "validate": cmd_validate, "review": cmd_review, "fit-reliability": cmd_fit_reliability,
+     "evaluate": cmd_evaluate}[args.cmd](args, s)
 
 
 if __name__ == "__main__":

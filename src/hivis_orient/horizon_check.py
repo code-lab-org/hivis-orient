@@ -96,6 +96,38 @@ def check(cam, sky: np.ndarray, water: np.ndarray, overlay: np.ndarray, horizon)
     return out
 
 
+DIP_DEG = 0.2             # dip of the sea-level horizon from H_MAX_M (0.18 deg): no sky can be lower
+
+
+def yaw_free_bounds(sky: np.ndarray, water: np.ndarray, overlay: np.ndarray, pitch: float, roll: float,
+                    hfov: float, hfov_sd: float) -> dict:
+    """The pitch range the image allows before the yaw is known.
+
+    The same two tests as :func:`check`, against the lowest horizon possible anywhere: the
+    sea-level horizon seen from H_MAX_M (``-DIP_DEG``). The sky's lower edge cannot be below
+    it, and water cannot be above 0 deg. The tests are repeated at the HFOV +-2 sd and the
+    weaker bound of each is kept, since the elevation of an off-centre row depends on the
+    field of view. Returns ``pitch_min_deg`` / ``pitch_max_deg`` (None where the image gives
+    no bound), with TOL_DEG of slack, and ``conflict`` when they cross by more than
+    CONFLICT_DEG (a mask error: then neither should be used)."""
+    from .geometry.camera import Camera
+    from .geometry.horizon import Horizon
+    h, w = sky.shape
+    flat = Horizon(np.arange(0.0, 360.0), np.full(360, -DIP_DEG), np.full(360, np.nan), 1.0)
+    c_lo, c_hi = [], []
+    for hf in (float(np.clip(hfov - 2 * hfov_sd, 20, 150)), float(np.clip(hfov + 2 * hfov_sd, 20, 150))):
+        r = check(Camera.from_hfov(0.0, pitch, roll, hf, w, h), sky, water, overlay, flat)
+        c_lo.append(r["pitch_correction_min_deg"])
+        c_hi.append(r["pitch_correction_max_deg"])
+    c_min = None if any(c is None for c in c_lo) else min(c_lo)
+    c_max = None if any(c is None for c in c_hi) else max(c_hi)
+    lo = None if c_min is None else pitch + c_min - TOL_DEG
+    hi = None if c_max is None else pitch + c_max + TOL_DEG
+    conflict = lo is not None and hi is not None and lo > hi + CONFLICT_DEG
+    return {"pitch_min_deg": None if lo is None else round(lo, 2),
+            "pitch_max_deg": None if hi is None else round(hi, 2), "conflict": bool(conflict)}
+
+
 def verdict(c_min: float | None, c_max: float | None) -> str:
     """The verdict on bounds ``c_min <= c <= c_max`` for the pitch correction c (deg)."""
     if c_min is None and c_max is None:

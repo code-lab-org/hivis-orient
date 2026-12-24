@@ -68,6 +68,7 @@ def summary_rows(output_dir: Path) -> pd.DataFrame:
                                        "roll_deg", "hfov_deg", "hfov_sd_deg", "confidence", "geometry_source")},
             "azimuth_ci95_lo": (est.get("azimuth_ci95_deg") or [None, None])[0],
             "azimuth_ci95_hi": (est.get("azimuth_ci95_deg") or [None, None])[1],
+            "p_opposite_direction": est.get("p_opposite_direction"),
             "stated_azimuth_deg": d.get("validation", {}).get("stated_azimuth_deg"),
             "reviewed_azimuth_deg": _reviewed(d["camera"]["camId"], d["epoch"]["index"]),
             "stream_azimuth_deg": stream[0] if stream else None,

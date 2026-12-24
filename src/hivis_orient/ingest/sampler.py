@@ -60,6 +60,24 @@ def choose_days(daily: pd.DataFrame, clear_per_month: int, overcast_per_season: 
     return pd.concat([clear, over])
 
 
+def sampling_window(cam: dict, settings: Settings) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """(start, end) UTC of the days that can be sampled: the lookback window ending at the
+    newest image, and at least 6 days ago (the weather archive's delay)."""
+    now = pd.Timestamp.now(tz="UTC")
+    end = pd.to_datetime(cam.get("newestImageDT") or now, utc=True)
+    created = pd.to_datetime(cam.get("createdDate") or end - pd.Timedelta(days=settings.lookback_days), utc=True)
+    start = max(created, end - pd.Timedelta(days=settings.lookback_days))
+    return start, min(end, now - pd.Timedelta(days=6))
+
+
+def _listing(nims: NimsClient, cam_id: str, start: pd.Timestamp, end: pd.Timestamp):
+    """All filenames of the window (a few month-long, mostly cached requests), sorted by time."""
+    listed = nims.list_files_range(cam_id, start - pd.Timedelta(days=1), end + pd.Timedelta(days=2))
+    ftimes = pd.DatetimeIndex([filename_time(f) for f in listed], tz="UTC")
+    order = np.argsort(ftimes.asi8)
+    return np.asarray(listed, dtype=object)[order], ftimes[order]
+
+
 def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: WeatherClient,
                   min_spacing_min: float = 10.0, min_files_per_day: int = 2,
                   target_frames_per_day: float = 30.0, max_quota_mult: int = 4) -> pd.DataFrame:
@@ -70,22 +88,13 @@ def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: Weat
     """
     cam_id, tz = cam["camId"], cam.get("tz") or "UTC"
     lat, lon = float(cam["lat"]), float(cam["lng"])
-    now = pd.Timestamp.now(tz="UTC")
-    end = pd.to_datetime(cam.get("newestImageDT") or now, utc=True)
-    created = pd.to_datetime(cam.get("createdDate") or end - pd.Timedelta(days=settings.lookback_days), utc=True)
-    start = max(created, end - pd.Timedelta(days=settings.lookback_days))
-    wx_end = min(end, now - pd.Timedelta(days=6))
+    start, wx_end = sampling_window(cam, settings)
     if wx_end <= start:
         log.warning("%s: history too short for weather-based sampling", cam_id)
         return pd.DataFrame()
     daily = daily_weather(weather, lat, lon, tz, start, wx_end)
     cands = choose_days(daily, settings.clear_days_per_month, settings.overcast_days_per_season)
-
-    # all filenames of the window in a few month-long requests; days are cut out locally
-    listed = nims.list_files_range(cam_id, start - pd.Timedelta(days=1), wx_end + pd.Timedelta(days=2))
-    ftimes = pd.DatetimeIndex([filename_time(f) for f in listed], tz="UTC")
-    order = np.argsort(ftimes.asi8)
-    listed, ftimes = np.asarray(listed, dtype=object)[order], ftimes[order]
+    listed, ftimes = _listing(nims, cam_id, start, wx_end)
 
     rows = []
     most_files = 0          # most daylight frames found on any listed day (for the log)
@@ -178,3 +187,91 @@ def summarize_manifest(man: pd.DataFrame) -> dict:
         "last": str(man["time"].max()),
         "sun_az_range": [float(np.nanmin(man["sun_az"])), float(np.nanmax(man["sun_az"]))],
     }
+
+
+def targeted_frames(cam: dict, settings: Settings, nims: NimsClient, weather: WeatherClient, http: Http,
+                    in_view, first: pd.Timestamp, last: pd.Timestamp, exclude: set,
+                    max_days: int = 12, max_cloud: float = 30.0, min_predicted: int = 2,
+                    min_spacing_min: float = 10.0) -> pd.DataFrame:
+    """Extra clear-day frames where a provisional sun/glint fit predicts the sun or glint in
+    view, downloaded and in manifest form (``resampled`` = True).
+
+    ``in_view(sun_az, sun_el)`` returns a bool per frame time. Clear days between ``first``
+    and ``last`` (local dates of one view epoch) and not in ``exclude`` are ranked by how
+    many of their frames the fit predicts in view; the best ``max_days`` days with at
+    least ``min_predicted`` such frames are taken, each with its predicted frames and one
+    neighbour either side, so that consecutive detections can form a sun track.
+
+    The prediction only chooses which days to look at; the detections in them are new data,
+    so a wrong fit predicts frames in which nothing is found."""
+    cam_id, tz = cam["camId"], cam.get("tz") or "UTC"
+    lat, lon = float(cam["lat"]), float(cam["lng"])
+    start, wx_end = sampling_window(cam, settings)
+    if wx_end <= start:
+        return pd.DataFrame()
+    daily = daily_weather(weather, lat, lon, tz, start, wx_end)
+    days = [pd.Timestamp(d) for d, r in daily.iterrows() if r["cloud_mean"] <= max_cloud
+            and first <= pd.Timestamp(d).date() <= last and pd.Timestamp(d).date() not in exclude]
+    if not days:
+        return pd.DataFrame()
+    listed, ftimes = _listing(nims, cam_id, start, wx_end)
+    picks = []
+    for day in days:
+        bounds = daylight_bounds(day, tz, lat, lon, settings.min_sun_elevation_deg)
+        if bounds is None:
+            continue
+        lo, hi = ftimes.searchsorted(pd.Timestamp(bounds[0])), ftimes.searchsorted(pd.Timestamp(bounds[1]))
+        if hi - lo < min_predicted:
+            continue
+        t = ftimes[lo:hi]
+        sp = sun_position(t, lat, lon)
+        hit = np.asarray(in_view(sp["sun_az"].to_numpy(), sp["sun_el"].to_numpy()), bool)
+        if hit.sum() < min_predicted:
+            continue
+        take = hit | np.r_[hit[1:], False] | np.r_[False, hit[:-1]]
+        picks.append((int(hit.sum()), -float(daily.loc[day.date(), "cloud_mean"]) if day.date() in daily.index
+                      else 0.0, day, lo + np.flatnonzero(take)))
+    picks.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    rows = []
+    for _, _, day, idx in picks[:max_days]:
+        df = pd.DataFrame({"filename": listed[idx], "time": ftimes[idx]})
+        keep, prev = [], None
+        for t in df["time"]:
+            ok = prev is None or (t - prev).total_seconds() >= min_spacing_min * 60
+            keep.append(ok)
+            prev = t if ok else prev
+        df = df[keep]
+        df["date_local"] = day.date()
+        df["day_type"] = "clear"
+        df["cloud_mean"] = float(daily.loc[day.date(), "cloud_mean"]) if day.date() in daily.index else np.nan
+        rows.append(df)
+    if not rows:
+        return pd.DataFrame()
+    man = pd.concat(rows, ignore_index=True)
+    sp = sun_position(man["time"], lat, lon)
+    man["sun_az"], man["sun_el"] = sp["sun_az"].to_numpy(), sp["sun_el"].to_numpy()
+    man.insert(0, "camId", cam_id)
+    man["variant"] = settings.image_variant
+    man["path"] = [str(image_path(settings, settings.image_variant, cam_id, f)) for f in man["filename"]]
+    man["resampled"] = True
+    items = [(image_url(r.camId, r.filename, r.variant), Path(r.path)) for r in man.itertuples()]
+    errs = download_many(http, items, workers=settings.download_workers, progress=False)
+    if errs:
+        log.warning("%s: %d targeted downloads failed", cam_id, len(errs))
+    man["available"] = [(Path(p).exists() and Path(p).stat().st_size > 0) for p in man["path"]]
+    return man[man["available"]].reset_index(drop=True)
+
+
+def append_to_manifest(settings: Settings, cam_id: str, extra: pd.DataFrame) -> None:
+    """Add targeted frames to the camera's manifest, so a rerun uses them as ordinary frames."""
+    mp = manifest_path(settings, cam_id)
+    if extra.empty or not mp.exists():
+        return
+    man = pd.read_parquet(mp)
+    if "resampled" not in man:
+        man["resampled"] = False
+    add = extra.drop(columns=["available"], errors="ignore")
+    add = add[~add["filename"].isin(man["filename"])]
+    out = pd.concat([man, add[[c for c in man.columns if c in add.columns]]], ignore_index=True)
+    out["resampled"] = out["resampled"].fillna(False).astype(bool)
+    out.sort_values("time").reset_index(drop=True).to_parquet(mp, index=False)

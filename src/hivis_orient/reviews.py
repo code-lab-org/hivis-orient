@@ -22,6 +22,7 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 log = logging.getLogger(__name__)
@@ -138,6 +139,48 @@ def upsert(review: dict, path: str | Path | None = None, delete: bool = False) -
         tmp.replace(p)
         load.cache_clear()
     return kept
+
+
+CO_LOCATED_M = 5.0       # NIMS coordinates this close: one site (often the gauge's coordinates)
+
+
+def _reviewed_latlng(cam_id: str, path: str | None = None) -> tuple[float, float] | None:
+    """A reviewed position for the camera: its camera-wide row, else any epoch's."""
+    t = load(path)
+    if t.empty or "lat" not in t:
+        return None
+    rows = t[(t["camId"] == cam_id) & t["lat"].notna() & t["lng"].notna()]
+    if rows.empty:
+        return None
+    rows = rows.sort_values("epoch_index", na_position="first")
+    return float(rows["lat"].iloc[0]), float(rows["lng"].iloc[0])
+
+
+def reviewed_position(cam_id: str, lat: float, lng: float, cameras: list[dict] | None = None,
+                      path: str | None = None) -> tuple[float, float, str] | None:
+    """(lat, lng, source) of a reviewed camera position, if there is one.
+
+    The camera's own reviewed position comes first. Otherwise, a camera whose NIMS
+    coordinates are within CO_LOCATED_M of this one's (typically two cameras that were both
+    given the gauge's coordinates) and that has a reviewed position lends it: the reviewed
+    point is on site, while the shared NIMS point can be far off. Only positions are taken
+    from reviews, never azimuths, so the reviews stay independent validation data."""
+    own = _reviewed_latlng(cam_id, path)
+    if own is not None:
+        return own[0], own[1], "reviewed position"
+    if not cameras:
+        return None
+    k = 111_320.0
+    for c in cameras:
+        oid = c.get("camId")
+        if oid == cam_id or c.get("lat") is None or c.get("lng") is None:
+            continue
+        d = float(np.hypot((float(c["lat"]) - lat) * k, (float(c["lng"]) - lng) * k * np.cos(np.radians(lat))))
+        if d <= CO_LOCATED_M:
+            pos = _reviewed_latlng(oid, path)
+            if pos is not None:
+                return pos[0], pos[1], f"reviewed position of co-located camera {oid}"
+    return None
 
 
 def azimuth(review: dict | None) -> float | None:
