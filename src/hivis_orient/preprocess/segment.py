@@ -12,7 +12,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from ..parallel import torch_device
+from ..parallel import on_device
 
 log = logging.getLogger(__name__)
 
@@ -22,10 +22,10 @@ WATER_LABELS = {"water", "sea", "river", "lake", "swimming pool", "waterfall", "
 
 
 @lru_cache(maxsize=1)
-def _segformer():
+def _segformer(device: str):
     from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
     proc = AutoImageProcessor.from_pretrained(SEGFORMER_ID)
-    model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_ID).eval().to(torch_device())
+    model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_ID).eval().to(device)
     return proc, model
 
 
@@ -39,10 +39,14 @@ def segformer_available() -> bool:
 
 
 def segformer_labels(rgb: np.ndarray) -> tuple[np.ndarray, dict[int, str]]:
+    return on_device(lambda device: _segformer_labels(rgb, device))
+
+
+def _segformer_labels(rgb: np.ndarray, device: str) -> tuple[np.ndarray, dict[int, str]]:
     import torch
-    proc, model = _segformer()
+    proc, model = _segformer(device)
     with torch.no_grad():
-        inputs = proc(images=rgb, return_tensors="pt").to(model.device)
+        inputs = proc(images=rgb, return_tensors="pt").to(device)
         logits = model(**inputs).logits
         up = torch.nn.functional.interpolate(logits, size=rgb.shape[:2], mode="bilinear", align_corners=False)
         lab = up.argmax(dim=1)[0].cpu().numpy()
