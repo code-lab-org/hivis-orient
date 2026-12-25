@@ -14,8 +14,9 @@ at the frame times where the gauge's datum is published (:mod:`hivis_orient.api.
 else by the lidar's flattened water surface. Reviewed orientations
 (``reviews/orientation_reviews.csv``, :mod:`hivis_orient.reviews`) replace the pipeline's
 azimuth (and position). ``--yaw-check`` adds a full-circle yaw scan of the shoreline match
-as a diagnostic. Writes ``height.json`` and ``height_fit.png``
-per epoch and ``height_summary.csv``.
+as a diagnostic. A height that comes out as "fitted" is fitted again on other frames
+(:func:`frame_check`) and stays "fitted" only if most of the fits are. Writes ``height.json``
+and ``height_fit.png`` per epoch and ``height_summary.csv``.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ import pandas as pd
 from .config import DEM_NEAR_SIZE, Settings
 from .datum import (AS_PUBLISHED, EGM2008, KEPT_AS_GIVEN, datum_zero_above_egm2008, local_datum,
                     table_vertical_datum)
-from .finished import finished_epochs, load_scene, run_cameras
+from .finished import FinishedEpoch, Scene, finished_epochs, load_scene, run_cameras
 
 log = logging.getLogger(__name__)
 
@@ -157,11 +158,51 @@ def _dem_blockiness(dem) -> float:
     return float(d[slope].mean()) if slope.any() else float("nan")
 
 
+# the frame check: a "fitted" height is fitted again on this many sets of frames with no day in common,
+# and stays "fitted" only if at least FRAME_CHECK_MIN of all the fits (the first one included) are
+FRAME_SETS = 3
+FRAME_CHECK_MIN = 3
+FRAMES_NOTE = "depends on the frames used; height not reliable"
+
+
+def _fit(ep: FinishedEpoch, sc: Scene, settings: Settings, use_gauge: bool, yaw_check: bool = False):
+    """(height fit, water level at the gauge, terrain) of a scene."""
+    from .evidence.water_height import fit_height
+    terr = _terrain(sc.lat, sc.lon, settings)
+    gauge = (_gauge_level(ep.camera, sc.frames, settings) if use_gauge
+             else {"used": False, "reason": "not requested"})
+    fit = fit_height(sc.cam, sc.water, ~sc.overlay, terr, yaw_sd=sc.yaw_sd,
+                     pitch_sd=max(0.2, float(ep.estimate.get("elevation_sd_deg") or 1.0)),
+                     water_level=gauge.get("level_tol"), yaw_check=yaw_check, workers=settings.cpu_workers)
+    return fit, gauge, terr
+
+
+def frame_check(fit, refit) -> dict:
+    """Whether a "fitted" height holds on other frames. ``refit(take)`` fits the view on the days
+    ``take`` picks; a set without enough frames counts as not fitted. Where fewer than
+    FRAME_CHECK_MIN of the fits are "fitted", the note and flags of ``fit`` say so."""
+    runs = [fit]
+    for k in range(FRAME_SETS):
+        try:
+            runs.append(refit(slice(k, None, FRAME_SETS)))
+        except RuntimeError as e:                    # too few frames (see load_scene)
+            runs.append(str(e))
+    rows = [{"note": r, "height_above_ground_m": None, "camera_elev_m": None} if isinstance(r, str) else
+            {k: r.to_dict()[k] for k in ("note", "height_above_ground_m", "camera_elev_m")} for r in runs]
+    n = sum(r["note"] == "fitted" for r in rows)
+    heights = [r["height_above_ground_m"] for r in rows if r["height_above_ground_m"] is not None]
+    spread = round(max(heights) - min(heights), 2) if heights else None
+    if n < FRAME_CHECK_MIN:
+        fit.note = FRAMES_NOTE
+        fit.flags.append(f"fitted on only {n} of {len(rows)} sets of frames (heights above ground "
+                         + ", ".join("-" if r["height_above_ground_m"] is None else f"{r['height_above_ground_m']:.1f}"
+                                     for r in rows) + " m)")
+    return {"n_fitted": n, "n_sets": len(rows), "height_range_m": spread, "fits": rows}
+
+
 def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None, out: Path,
             catalog: dict | None = None, table_datum: str = AS_PUBLISHED, use_gauge: bool = True,
             yaw_check: bool = False) -> list[dict]:
-    from .evidence.water_height import fit_height
-
     rows = []
     for ep in finished_epochs(cam_id, source, fallback):
         t0 = time.time()
@@ -172,13 +213,9 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
         try:
             sc = load_scene(ep, settings)
             cam, review = sc.cam, sc.review
-            terr = _terrain(sc.lat, sc.lon, settings)
-            gauge = (_gauge_level(camera, sc.frames, settings) if use_gauge
-                     else {"used": False, "reason": "not requested"})
-            fit = fit_height(cam, sc.water, ~sc.overlay, terr, yaw_sd=sc.yaw_sd,
-                             pitch_sd=max(0.2, float(est.get("elevation_sd_deg") or 1.0)),
-                             water_level=gauge.get("level_tol"), yaw_check=yaw_check,
-                             workers=settings.cpu_workers)
+            fit, gauge, terr = _fit(ep, sc, settings, use_gauge, yaw_check)
+            checked = (frame_check(fit, lambda take: _fit(ep, load_scene(ep, settings, take), settings, use_gauge)[0])
+                       if fit.available and fit.note == "fitted" else None)
             if review:
                 fit.flags.append(f"review ({review.get('source')}): "
                                  + (f"azimuth {cam.yaw:g} +- {review['azimuth_tol_deg']:g} deg"
@@ -187,7 +224,8 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
             if gauge.get("flag") and fit.available:
                 fit.flags.append(gauge["flag"])
             res = fit.to_dict() | {"gauge": {k: v for k, v in gauge.items() if k != "level_tol"},
-                                   "review": review, "segmentation": sc.segmentation, "n_frames": int(len(sc.frames)),
+                                   "frame_check": checked, "review": review, "segmentation": sc.segmentation,
+                                   "n_frames": int(len(sc.frames)),
                                    "dem_blockiness": round(_dem_blockiness(terr.dems[0]), 3),
                                    "camera": camera, "estimate": est, "camera_model": ep.camera_model}
             if res["dem_blockiness"] > 0.3:
@@ -225,6 +263,8 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
                     "reviewed": bool(review), "orientation_yaw": round(cam.yaw % 360, 1),
                     "yaw_check_best": (res.get("yaw_check") or {}).get("best_yaw_deg"),
                     "yaw_check_prefers_other": (res.get("yaw_check") or {}).get("prefers_other"),
+                    "frame_check_fitted": (checked or {}).get("n_fitted"),
+                    "frame_check_range_m": (checked or {}).get("height_range_m"),
                     "flags": " | ".join(res["flags"])}
         except Exception as e:  # noqa: BLE001 - report and continue with the next epoch
             log.exception("%s %s failed", cam_id, ep.name)
