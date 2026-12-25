@@ -229,6 +229,25 @@ def test_refinement_stays_within_the_yaw_limit():
         assert 4.0 < r.pose[2] <= 5.0 + 1e-6
 
 
+def test_hopeless_searches_stop_early():
+    """A search far below the best ends after HOPELESS_EVALS evaluations with the best it found; one
+    that is close, or has no limit, runs on to the same result."""
+    class Hill:
+        def __call__(self, pose, zws, Hs, workers=1):
+            return np.full((len(zws), len(Hs)), 0.5 - 0.01 * np.hypot(pose[0] - 9.0, pose[1] + 7.0))
+
+    def run(**kw):
+        obj = wh._Objective(Hill(), 48.0, 5.0)
+        return wh._nelder_mead(obj, (0.0, 0.0, 0.0), (4.0, 4.0, 1.0), [0.0], [8.0], **kw), obj.n
+
+    full, n_full = run()
+    stopped, n = run(give_up=0.7)
+    assert n == wh.HOPELESS_EVALS < n_full
+    assert 0.3 < stopped.score < full.score and stopped.H == 8.0
+    close, n = run(give_up=stopped.score - 0.01)
+    assert n == n_full and close.score == full.score
+
+
 GOOD = dict(H=8.0, dx=2.0, dy=-3.0, dyaw=0.1, z_w=0.0, z_w_ref=0.0, iou=0.95, shore_f=0.9, score=0.85, A=5.0,
             ground_relief=0.3, pitch_sensitivity=0.5, profile_H=np.array([2.0, 5.0, 8.0, 12.0, 30.0]),
             profile_iou=np.array([0.2, 0.6, 0.85, 0.5, 0.1]))
