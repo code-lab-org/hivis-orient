@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import multiprocessing
 import threading
 import time
@@ -16,6 +17,28 @@ from urllib3.util.retry import Retry
 
 from ..config import (NIMS_BASE, NLDI_BASE, OPEN_METEO_ARCHIVE, THREEDEP_EXPORT, USER_AGENT,
                       USGS_IMAGERY_TILES)
+
+log = logging.getLogger(__name__)
+
+
+class LoggedRetry(Retry):
+    """Retries that say so when a server makes us wait. urllib3 sleeps silently, for as long as the
+    server's ``Retry-After`` asks, which can be many minutes for an hourly request limit."""
+
+    host = "server"
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        new = super().increment(method, url, response, error, _pool, _stacktrace)
+        new.host = getattr(_pool, "host", self.host)
+        return new
+
+    def sleep(self, response=None) -> None:
+        asked = self.get_retry_after(response) if response is not None and self.respect_retry_after_header else None
+        if asked or (response is not None and response.status == 429):
+            log.warning("%s: %s (HTTP %d); waiting %.0f s before trying again", self.host,
+                        "request limit reached" if response.status == 429 else "asked to wait",
+                        response.status, asked or self.get_backoff_time())
+        super().sleep(response)
 
 
 class Pacer:
@@ -54,7 +77,7 @@ def use_pacer(pacer: Pacer | None) -> None:
 class Http:
     def __init__(self, min_interval: dict[str, float] | None = None, default_interval: float = 0.2):
         self.session = requests.Session()
-        retry = Retry(
+        retry = LoggedRetry(
             total=5,
             backoff_factor=1.0,
             status_forcelist=(429, 500, 502, 503, 504),

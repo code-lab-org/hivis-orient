@@ -85,6 +85,7 @@ RELIEF_RADIUS_M = 3.0              # ground relief around the camera: sensitivit
 OVER_WATER_TOL = 0.3               # ground this close to the DEM water level counts as water
 UNDERGROUND_TOL = 0.5              # camera may not be further below the DEM ground at its position
 MIN_ABOVE_GROUND = 1.0             # m: a camera fitted closer than this to the ground under it is implausible
+MAX_INTERVAL_M = 5.0               # m: a height whose interval is wider than this is not "fitted"
 MIN_WATER_FRAC = 0.05              # of the valid pixels below the horizon
 MIN_IOU = 0.75
 # lidar water: 3DEP replaces water by a flat (hydro-flattened) surface at the level of the
@@ -783,6 +784,8 @@ def _labels(fit: HeightFit, xy_radius: float, yaw_sd: float, rivals: list[Soluti
     sens = fit.pitch_sensitivity
     far = H > 0 and (sens / H > FAR_SHORE_REL or sens > FAR_SHORE_M_PER_DEG)
     weak = match < WEAK_SHORE
+    lo, hi = (fit.A_lo, fit.A_hi) if np.isfinite(A) else (fit.H_lo, fit.H_hi)     # H without DEM ground
+    wide = hi - lo > MAX_INTERVAL_M                       # False without an interval (NaN)
 
     flags = []
     if at_edge:
@@ -798,6 +801,9 @@ def _labels(fit: HeightFit, xy_radius: float, yaw_sd: float, rivals: list[Soluti
         flags.append(f"only an upper bound: heights down to {prof_H[0]:g} m (the lowest profiled) fit as well")
     elif fits_highest:
         flags.append(f"only a lower bound: heights up to {prof_H[-1]:g} m (the highest profiled) fit as well")
+    if wide:
+        flags.append(f"wide interval: heights {lo:.1f}-{hi:.1f} m fit about as well "
+                     f"(more than {MAX_INTERVAL_M:g} m apart)")
     if irregular:
         flags.append("irregular height profile (the fit is not well behaved; interval unreliable)")
     if rivals:
@@ -835,6 +841,7 @@ def _labels(fit: HeightFit, xy_radius: float, yaw_sd: float, rivals: list[Soluti
                           (fits_lowest and fits_highest, "not constrained"),
                           (fits_lowest, "upper bound only"),
                           (fits_highest, "lower bound only"),
+                          (wide, "wide interval; height not reliable"),
                           (irregular, "fitted (irregular profile)")):
         if problem:
             return note, flags
@@ -871,7 +878,8 @@ def fit_height(cam: Camera, water: np.ndarray, valid: np.ndarray, terr: Terrain,
     shorelines in view are too far away to constrain the height, and the note says so. It also
     says so where the shoreline match is weak (below WEAK_SHORE): many poses then score about
     the same, and the reported interval is too narrow. The same goes for a camera fitted less than
-    MIN_ABOVE_GROUND above the ground under it. Only a "fitted" height is meant for use."""
+    MIN_ABOVE_GROUND above the ground under it, and for an interval wider than MAX_INTERVAL_M. Only a
+    "fitted" height is meant for use."""
     pitch_sd = max(float(pitch_sd), PITCH_SD_FLOOR)
     yaw_sd = float(np.clip(yaw_sd, 0.5, 15.0))
     small, whole = (_view(cam, water, valid, w) for w in (COARSE_WIDTH, FINE_WIDTH))

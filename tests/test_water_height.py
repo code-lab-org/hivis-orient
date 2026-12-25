@@ -266,6 +266,9 @@ GOOD = dict(H=8.0, dx=2.0, dy=-3.0, dyaw=0.1, z_w=0.0, z_w_ref=0.0, iou=0.95, sh
     ({"profile_iou": np.array([0.85, 0.85, 0.85, 0.5, 0.1])}, "upper bound only", "only an upper bound"),
     ({"profile_iou": np.array([0.2, 0.6, 0.85, 0.85, 0.85])}, "lower bound only", "only a lower bound"),
     ({"profile_iou": np.array([0.7, 0.6, 0.85, 0.5, 0.1])}, "fitted (irregular profile)", "irregular height profile"),
+    ({"A_lo": 3.0, "A_hi": 8.1}, "wide interval; height not reliable", "wide interval: heights 3.0-8.1 m"),
+    ({"A_lo": 3.0, "A_hi": 7.9, "H_lo": 1.0, "H_hi": 9.0}, "fitted", None),
+    ({"A": np.nan, "H_lo": 5.0, "H_hi": 11.0}, "wide interval; height not reliable", "wide interval: heights 5.0-11.0 m"),
     # flags that leave the height usable
     ({"dyaw": 3.9}, "fitted", "yaw correction at the edge"),
     ({"H": 39.5}, "fitted", "height at the top of the search range"),
