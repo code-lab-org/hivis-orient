@@ -60,6 +60,9 @@ PROFILE_NEAR = np.array([0.85, 0.92, 1.08, 1.15])
 JAGGED = 0.05                      # a profile point this far below both neighbours marks it irregular
 DIP_TOL = 0.02                     # profile points this far below a neighbour are re-fitted from its pose
 REFIT_PASSES = 3
+HOPELESS_EVALS = 8                 # a profile search still HOPELESS_GAP below the best score after this many
+HOPELESS_GAP = 0.2                 # evaluations is stopped: later ones gained at most 0.11 in 14 real fits,
+                                   # and only scores within SCORE_TOL of the best count
 WEAK_SHORE = 0.6                   # shoreline F x IoU (whole image) below this is a weak match, not "fitted"
 YAW_EDGE = 0.2                     # deg: a yaw correction this close to its limit is flagged (the search's xatol)
 BAND_FRAC = 0.12                   # fine-stage pixels within this fraction of the width of water
@@ -329,6 +332,10 @@ class HeightFit:
                 "yaw_check": self.yaw_check, "flags": self.flags}
 
 
+class _Hopeless(Exception):
+    """Ends a search that cannot come near the best solution."""
+
+
 class Solution(NamedTuple):
     """A camera pose with its water level and height above it, and how well it matches."""
     score: float
@@ -510,24 +517,34 @@ class _Objective:
         return float(sc[iz, ih]), float(zws[iz]), float(Hs[ih])
 
 
-def _nelder_mead(obj: _Objective, x0, scale, zws, Hs, maxfev: int = NM_MAXFEV) -> Solution:
+def _nelder_mead(obj: _Objective, x0, scale, zws, Hs, maxfev: int = NM_MAXFEV,
+                 give_up: float = -np.inf) -> Solution:
     """Maximise the score over (dx, dy, dyaw) by Nelder-Mead; the score is a staircase in
-    the pose, which Nelder-Mead tolerates better than gradient or coordinate searches."""
+    the pose, which Nelder-Mead tolerates better than gradient or coordinate searches. A search that
+    is still below ``give_up`` after HOPELESS_EVALS evaluations ends there."""
     from scipy.optimize import minimize
     x0 = np.asarray(x0, float)
     best = Solution(-np.inf, x0.copy(), float(np.atleast_1d(zws)[0]), float(np.atleast_1d(Hs)[0]))
 
+    n = 0
+
     def f(p):
-        nonlocal best
+        nonlocal best, n
         sc, zw, H = obj(p, zws, Hs)
         if sc > best.score:
             best = Solution(sc, np.array(p, float), zw, H)
+        n += 1
+        if n == HOPELESS_EVALS and best.score < give_up:
+            raise _Hopeless
         return -sc
 
     step = np.where(np.abs(x0 + scale) > obj.bounds, -1.0, 1.0) * scale      # start inside the search
     simplex = np.vstack([x0, x0 + np.diag(step)])
-    minimize(f, x0, method="Nelder-Mead",
-             options={"initial_simplex": simplex, "xatol": 0.2, "fatol": 1e-4, "maxfev": maxfev})
+    try:
+        minimize(f, x0, method="Nelder-Mead",
+                 options={"initial_simplex": simplex, "xatol": 0.2, "fatol": 1e-4, "maxfev": maxfev})
+    except _Hopeless:
+        pass
     return best
 
 
@@ -689,14 +706,16 @@ def _refine(p: _Problem, obj: _Objective, starts: list[Solution]) -> list[Soluti
 
 def _profile(p: _Problem, obj: _Objective, coarse: _Coarse, best: Solution) -> tuple[list[Solution], Solution]:
     """Step 3: the best solution at each of a range of fixed heights, in order of height, and the
-    best of all (included in them: it may come from a candidate between the heights)."""
+    best of all (included in them: it may come from a candidate between the heights). Searches far
+    below the best are cut short, so low scores are approximate."""
     heights = np.unique(np.round(np.concatenate([PROFILE_GRID, best.H * PROFILE_NEAR]), 2))
     small = tuple(v / 2 for v in p.scale)
     found: dict[int, Solution] = {}
     seeded: set[tuple[int, int]] = set()     # (j, k): height j was started from neighbour k's pose
 
     def fit_at(j: int, pose, z0: float) -> Solution:
-        return _nelder_mead(obj, pose, small, p.levels_near(z0), heights[j:j + 1], maxfev=NM_MAXFEV // 2)
+        return _nelder_mead(obj, pose, small, p.levels_near(z0), heights[j:j + 1], maxfev=NM_MAXFEV // 2,
+                            give_up=best.score - HOPELESS_GAP)
 
     # Outwards from the best height. Each starts from the best of: the best coarse pose for that
     # height, the poses found for the neighbouring heights, and the best pose so far.
