@@ -78,6 +78,49 @@ def _listing(nims: NimsClient, cam_id: str, start: pd.Timestamp, end: pd.Timesta
     return np.asarray(listed, dtype=object)[order], ftimes[order]
 
 
+def _daylight(ftimes: pd.DatetimeIndex, day: pd.Timestamp, tz: str, lat: float, lon: float,
+              settings: Settings) -> slice:
+    """Where the daylight of local date ``day`` lies in the sorted ``ftimes``."""
+    bounds = daylight_bounds(day, tz, lat, lon, settings.min_sun_elevation_deg)
+    if bounds is None:
+        return slice(0, 0)
+    return slice(*(int(ftimes.searchsorted(pd.Timestamp(b))) for b in bounds))
+
+
+def _day_rows(files: np.ndarray, times: pd.DatetimeIndex, day: pd.Timestamp, day_type: str, cloud_mean: float,
+              min_spacing_min: float) -> pd.DataFrame:
+    """Manifest rows of one day: the frames (in time order) at least ``min_spacing_min`` apart."""
+    keep, last = [], None
+    for t in times:
+        ok = last is None or (t - last).total_seconds() >= min_spacing_min * 60
+        keep.append(ok)
+        last = t if ok else last
+    df = pd.DataFrame({"filename": files, "time": times})[keep]
+    df["date_local"], df["day_type"], df["cloud_mean"] = day.date(), day_type, cloud_mean
+    return df
+
+
+def _manifest(rows: list[pd.DataFrame], cam_id: str, lat: float, lon: float, settings: Settings) -> pd.DataFrame:
+    """The rows of all days with their sun positions and local paths."""
+    man = pd.concat(rows, ignore_index=True)
+    sp = sun_position(man["time"], lat, lon)
+    man["sun_az"], man["sun_el"] = sp["sun_az"].to_numpy(), sp["sun_el"].to_numpy()
+    man.insert(0, "camId", cam_id)
+    man["variant"] = settings.image_variant
+    man["path"] = [str(image_path(settings, settings.image_variant, cam_id, f)) for f in man["filename"]]
+    return man
+
+
+def _download(man: pd.DataFrame, http: Http, settings: Settings, progress: bool = False) -> pd.DataFrame:
+    """Download the manifest's frames; ``available`` tells which are there."""
+    items = [(image_url(r.camId, r.filename, r.variant), Path(r.path)) for r in man.itertuples()]
+    errs = download_many(http, items, workers=settings.download_workers, progress=progress)
+    if errs:
+        log.warning("%s: %d downloads failed", man["camId"].iloc[0], len(errs))
+    man["available"] = [(Path(p).exists() and Path(p).stat().st_size > 0) for p in man["path"]]
+    return man
+
+
 def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: WeatherClient,
                   min_spacing_min: float = 10.0, min_files_per_day: int = 2,
                   target_frames_per_day: float = 30.0, max_quota_mult: int = 4) -> pd.DataFrame:
@@ -108,27 +151,12 @@ def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: Weat
         quota = c["quota"] * mult
         if taken.get(group, 0) >= quota or c["rank"] > quota + 6:
             continue
-        bounds = daylight_bounds(pd.Timestamp(date), tz, lat, lon, settings.min_sun_elevation_deg)
-        if bounds is None:
+        at = _daylight(ftimes, pd.Timestamp(date), tz, lat, lon, settings)
+        n_files = at.stop - at.start
+        most_files = max(most_files, n_files)
+        if n_files < min_files_per_day:
             continue
-        lo, hi = ftimes.searchsorted(pd.Timestamp(bounds[0])), ftimes.searchsorted(pd.Timestamp(bounds[1]))
-        files = list(listed[lo:hi])
-        most_files = max(most_files, len(files))
-        if len(files) < min_files_per_day:
-            continue
-        times = pd.DatetimeIndex([filename_time(f) for f in files])
-        df = pd.DataFrame({"filename": files, "time": times}).sort_values("time")
-        # enforce a minimum spacing
-        keep, last = [], None
-        for t in df["time"]:
-            ok = last is None or (t - last).total_seconds() >= min_spacing_min * 60
-            keep.append(ok)
-            if ok:
-                last = t
-        df = df[keep]
-        df["date_local"] = pd.Timestamp(date).date()
-        df["day_type"] = c["day_type"]
-        df["cloud_mean"] = c["cloud_mean"]
+        df = _day_rows(listed[at], ftimes[at], pd.Timestamp(date), c["day_type"], c["cloud_mean"], min_spacing_min)
         rows.append(df)
         per_day.append(len(df))
         taken[group] = taken.get(group, 0) + 1
@@ -136,15 +164,8 @@ def sample_camera(cam: dict, settings: Settings, nims: NimsClient, weather: Weat
         log.warning("%s: no sampled day has %d or more daylight frames (at most %d per day)",
                     cam_id, min_files_per_day, most_files)
         return pd.DataFrame()
-    man = pd.concat(rows, ignore_index=True)
-    sp = sun_position(man["time"], lat, lon)
-    man["sun_az"] = sp["sun_az"].to_numpy()
-    man["sun_el"] = sp["sun_el"].to_numpy()
-    man = man[man["sun_el"] > settings.min_sun_elevation_deg].reset_index(drop=True)
-    man.insert(0, "camId", cam_id)
-    man["variant"] = settings.image_variant
-    man["path"] = [str(image_path(settings, settings.image_variant, cam_id, f)) for f in man["filename"]]
-    return man
+    man = _manifest(rows, cam_id, lat, lon, settings)
+    return man[man["sun_el"] > settings.min_sun_elevation_deg].reset_index(drop=True)
 
 
 def manifest_path(settings: Settings, cam_id: str):
@@ -168,12 +189,7 @@ def fetch_camera(cam: dict, settings: Settings, nims: NimsClient | None = None,
             return man
         mp.parent.mkdir(parents=True, exist_ok=True)
         man.to_parquet(mp, index=False)
-    items = [(image_url(r.camId, r.filename, r.variant), Path(r.path)) for r in man.itertuples()]
-    errs = download_many(http, items, workers=settings.download_workers, progress=settings.progress)
-    if errs:
-        log.warning("%s: %d downloads failed", cam["camId"], len(errs))
-    man["available"] = [(Path(p).exists() and Path(p).stat().st_size > 0) for p in man["path"]]
-    return man
+    return _download(man, http, settings, settings.progress)
 
 
 def summarize_manifest(man: pd.DataFrame) -> dict:
@@ -217,48 +233,25 @@ def targeted_frames(cam: dict, settings: Settings, nims: NimsClient, weather: We
     listed, ftimes = _listing(nims, cam_id, start, wx_end)
     picks = []
     for day in days:
-        bounds = daylight_bounds(day, tz, lat, lon, settings.min_sun_elevation_deg)
-        if bounds is None:
+        at = _daylight(ftimes, day, tz, lat, lon, settings)
+        if at.stop - at.start < min_predicted:
             continue
-        lo, hi = ftimes.searchsorted(pd.Timestamp(bounds[0])), ftimes.searchsorted(pd.Timestamp(bounds[1]))
-        if hi - lo < min_predicted:
-            continue
-        t = ftimes[lo:hi]
+        t = ftimes[at]
         sp = sun_position(t, lat, lon)
         hit = np.asarray(in_view(sp["sun_az"].to_numpy(), sp["sun_el"].to_numpy()), bool)
         if hit.sum() < min_predicted:
             continue
         take = hit | np.r_[hit[1:], False] | np.r_[False, hit[:-1]]
-        picks.append((int(hit.sum()), -float(daily.loc[day.date(), "cloud_mean"]) if day.date() in daily.index
-                      else 0.0, day, lo + np.flatnonzero(take)))
-    picks.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    rows = []
-    for _, _, day, idx in picks[:max_days]:
-        df = pd.DataFrame({"filename": listed[idx], "time": ftimes[idx]})
-        keep, prev = [], None
-        for t in df["time"]:
-            ok = prev is None or (t - prev).total_seconds() >= min_spacing_min * 60
-            keep.append(ok)
-            prev = t if ok else prev
-        df = df[keep]
-        df["date_local"] = day.date()
-        df["day_type"] = "clear"
-        df["cloud_mean"] = float(daily.loc[day.date(), "cloud_mean"]) if day.date() in daily.index else np.nan
-        rows.append(df)
-    if not rows:
+        picks.append((int(hit.sum()), -float(daily.loc[day.date(), "cloud_mean"]), day,
+                      at.start + np.flatnonzero(take)))
+    if not picks:
         return pd.DataFrame()
-    man = pd.concat(rows, ignore_index=True)
-    sp = sun_position(man["time"], lat, lon)
-    man["sun_az"], man["sun_el"] = sp["sun_az"].to_numpy(), sp["sun_el"].to_numpy()
-    man.insert(0, "camId", cam_id)
-    man["variant"] = settings.image_variant
-    man["path"] = [str(image_path(settings, settings.image_variant, cam_id, f)) for f in man["filename"]]
+    picks.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    rows = [_day_rows(listed[idx], ftimes[idx], day, "clear", -neg_cloud, min_spacing_min)
+            for _, neg_cloud, day, idx in picks[:max_days]]
+    man = _manifest(rows, cam_id, lat, lon, settings)
     man["resampled"] = True
-    items = [(image_url(r.camId, r.filename, r.variant), Path(r.path)) for r in man.itertuples()]
-    errs = download_many(http, items, workers=settings.download_workers, progress=False)
-    if errs:
-        log.warning("%s: %d targeted downloads failed", cam_id, len(errs))
-    man["available"] = [(Path(p).exists() and Path(p).stat().st_size > 0) for p in man["path"]]
+    man = _download(man, http, settings)
     return man[man["available"]].reset_index(drop=True)
 
 

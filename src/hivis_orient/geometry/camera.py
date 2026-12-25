@@ -59,8 +59,16 @@ def rotations(yaw_deg, pitch_deg, roll_deg) -> np.ndarray:
 
 
 def rotation(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
-    """World(ENU)->camera rotation; rows are camera x(right), y(down), z(forward) in world."""
-    return rotations(yaw_deg, pitch_deg, roll_deg)
+    """World(ENU)->camera rotation; rows are camera x(right), y(down), z(forward) in world.
+
+    The same arithmetic as :func:`rotations` without its array handling: the calibration calls this
+    thousands of times per camera."""
+    psi, th, phi = np.radians(float(yaw_deg)), np.radians(float(pitch_deg)), np.radians(float(roll_deg))
+    sp, cp, st, ct, sf, cf = np.sin(psi), np.cos(psi), np.sin(th), np.cos(th), np.sin(phi), np.cos(phi)
+    ux, uy = -sp * st, -cp * st
+    return np.array([[cf * cp + sf * ux, cf * -sp + sf * uy, cf * 0.0 + sf * ct],
+                     [-(-sf * cp + cf * ux), -(-sf * -sp + cf * uy), -(-sf * 0.0 + cf * ct)],
+                     [sp * ct, cp * ct, st]])
 
 
 def undistort_radius(rd, k1: float) -> np.ndarray:
@@ -91,8 +99,11 @@ def distort_radius(rn, k1: float) -> np.ndarray:
 
 def _half_angle(half_px: float, f: float, k1: float) -> float:
     """Angle (deg) off-axis of the image point ``half_px`` pixels from the centre."""
-    rn = float(undistort_radius(half_px / f, k1))
-    return 90.0 if not np.isfinite(rn) else float(np.degrees(np.arctan(rn)))
+    rd = float(half_px / f)
+    k = k1 * (rd * rd)
+    if (k1 < 0 and 1.0 + k <= 0) or (k1 > 0 and k > 1.0):      # no ray there (see undistort_radius)
+        return 90.0
+    return float(np.degrees(np.arctan(rd / (1.0 + k))))
 
 
 def focal_from_hfov(hfov_deg: float, width: float) -> float:
@@ -190,8 +201,9 @@ class Camera:
             rd = np.hypot(xd, yd)
             s = np.where(rd > 0, undistort_radius(rd, self.k1) / np.where(rd > 0, rd, 1.0), 1.0)
             xn, yn = xd * s, yd * s
-        rc = np.column_stack([xn, yn, np.ones_like(xn)])
-        rc /= np.linalg.norm(rc, axis=1, keepdims=True)
+        n = np.sqrt(xn * xn + yn * yn + 1.0)
+        rc = np.empty((len(xn), 3))
+        rc[:, 0], rc[:, 1], rc[:, 2] = xn / n, yn / n, 1.0 / n
         return rc @ self.R
 
     def vanishing_point_h(self, d_world: np.ndarray) -> np.ndarray:

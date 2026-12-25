@@ -21,23 +21,22 @@ from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, s
                        sun_detect)
 from .evidence.base import Context, Evidence
 from .fusion.calibrate import CalibResult, build_observations, calibrate
-from .fusion.posterior import Estimate, fuse
+from .fusion.posterior import fuse
 from .fusion.reliability import aspect_class, for_settings
 from .geometry.camera import Camera
 from .geometry.circular import angdiff
-from .ingest.cache import read_rgb, to_gray
+from .ingest.cache import native_size, read_frames, to_gray
 from .ingest.epochs import detect_epochs
 from .ingest.sampler import append_to_manifest, fetch_camera, summarize_manifest, targeted_frames
-from .parallel import pmap
 from .preprocess.masks import Masks, overlay_mask, resize_mask, static_saturation
 from .preprocess.medians import median_images
 from .preprocess.segment import segment_sky_water
 from .preprocess.shading import compute_shading
-from .report import plots
-from .report.basemap import imagery_patch
-from .report.writer import write_json
+from .report.figures import save_figures
+from .report.writer import save_likelihoods, write_json
 
 log = logging.getLogger(__name__)
+
 
 class NoUsableFrames(RuntimeError):
     """The camera has no frames the pipeline can use (e.g. one image a day, or too little
@@ -50,15 +49,6 @@ MIN_CLEAR_DAYS = 3
 # every file analyze_epoch / analyze_camera may write to an epoch directory
 EPOCH_FILES = ("orientation.json", "yaw_evidence.png", "sun_track_overlay.png", "illumination_stats.png",
                "skyline_match.png", "fov_map.png", "masks.png", "sun_glint_inliers.csv", "likelihoods.npz")
-
-
-def _load_frames(paths: list[str], width: int, workers: int | None = None):
-    return pmap(lambda p: read_rgb(p, width), paths, workers)
-
-
-def _native_size(path: str) -> tuple[int, int] | None:
-    img = read_rgb(path)
-    return None if img is None else (img.shape[1], img.shape[0])
 
 
 def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: bool = True,
@@ -97,10 +87,10 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
     log.info("%s: loading %d frames", cam_id, len(man))
     sizes = {}
     for d, g in man.groupby("date_local"):
-        sizes[d] = _native_size(g["path"].iloc[len(g) // 2])
+        sizes[d] = native_size(g["path"].iloc[len(g) // 2])
     man["native_size"] = man["date_local"].map(sizes)
     man = man[man["native_size"].notna()].reset_index(drop=True)
-    imgs = _load_frames(man["path"].tolist(), settings.analysis_width, settings.cpu_workers)
+    imgs = read_frames(man["path"].tolist(), settings.analysis_width, settings.cpu_workers)
     ok = [i for i, im in enumerate(imgs) if im is not None]
     man = man.iloc[ok].reset_index(drop=True)
     imgs = [imgs[i] for i in ok]
@@ -242,7 +232,7 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
 
     save_likelihoods(out_dir / "likelihoods.npz", ctx.grid, [e1, e4, e5, e7])
     if make_plots:
-        result["figures"] = _save_figures(ctx, est, final_cam, calib, e4, e7, out_dir)
+        result["figures"] = save_figures(ctx, est, final_cam, calib, e4, e7, out_dir)
     if calib.inliers is not None:
         calib.inliers.drop(columns=["group"], errors="ignore").to_csv(out_dir / "sun_glint_inliers.csv", index=False)
     return result
@@ -272,19 +262,6 @@ def epoch_context(ctx: Context, e4: Evidence, e5: Evidence, e7: Evidence) -> dic
         out["e7_lens_robust"] = e7.params.get("systematic_sd_deg") is None
         out["e7_fit_ok"] = bool(e7.params.get("fit_ok", False))
     return out
-
-
-def save_likelihoods(path: Path, grid: np.ndarray, evidence: list[Evidence]) -> Path:
-    """The raw yaw curves of each module (before the reliability calibration), and each
-    component's, so the fusion can be re-run and its reliabilities refitted offline."""
-    arrays = {"grid": grid}
-    for e in evidence:
-        if e.ll_yaw is not None:
-            arrays[e.name] = np.asarray(e.ll_yaw, np.float32)
-        for c, ll in e.components.items():
-            arrays[f"{e.name}.{c}"] = np.asarray(ll, np.float32)
-    np.savez_compressed(path, **arrays)
-    return path
 
 
 def _in_view(ctx: Context, cam: Camera, kinds: set[str]):
@@ -375,79 +352,3 @@ def _reviewed_position(cam: dict, nims: NimsClient) -> dict:
     log.info("%s: using %s (%.6f, %.6f)", cam["camId"], src, lat, lng)
     return {**cam, "lat": lat, "lng": lng, "position_source": src,
             "nims_lat": cam["lat"], "nims_lng": cam["lng"]}
-
-
-def _save_figures(ctx: Context, est: Estimate, final_cam: Camera, calib: CalibResult, e4: Evidence,
-                  e7: Evidence, out_dir: Path) -> dict[str, str]:
-    """Write the diagnostic figures; returns {key: file name}. A figure that fails is logged
-    and skipped: it must not stop the analysis or the other figures."""
-    cam_id, lat, lon = ctx.cam["camId"], float(ctx.cam["lat"]), float(ctx.cam["lng"])
-    label = f"{cam_id} (epoch {ctx.epoch_index})"
-    estd = est.to_dict()
-    bg = ctx.medians[0] if ctx.medians else ctx.rgb[len(ctx.rgb) // 2]
-
-    def polar():
-        curves = {e.name: e.ll_yaw for e in est.evidence if e.available and e.ll_yaw is not None}
-        return plots.polar_yaw(ctx.grid, curves, est.posterior, estd, label, out_dir / "yaw_evidence.png")
-
-    def sun_overlay():
-        year = pd.Timestamp(ctx.frames["time"].iloc[-1]).year
-        return plots.sun_overlay(bg, final_cam, lat, lon, year, out_dir / "sun_track_overlay.png",
-                                 calib.inliers if calib.accepted else None)
-
-    def skyline():
-        return plots.skyline_match(bg, e7.diagnostics, ctx.native_size, est.yaw,
-                                   f"{label}: terrain skyline (3DEP)", out_dir / "skyline_match.png")
-
-    def illumination():
-        return plots.illumination_curves(e4.diagnostics, est.yaw, out_dir / "illumination_stats.png")
-
-    def fov_map():
-        bearings = {} if ctx.flow is None else {"downstream flow (NHD)": ctx.flow.downstream_bearing_deg}
-        return plots.fov_map(imagery_patch(lat, lon, ctx.settings), estd, out_dir / "fov_map.png",
-                             f"{cam_id}: view wedge on USGS imagery", bearings)
-
-    def masks():
-        return _save_masks_png(ctx, out_dir / "masks.png")
-
-    draw = {"polar": polar, "sun_overlay": sun_overlay}
-    if e7.diagnostics.get("fit") is not None:
-        draw["skyline"] = skyline
-    if e4.available:
-        draw["illumination"] = illumination
-    draw |= {"fov_map": fov_map, "masks": masks}
-    files = {}
-    for key, fn in draw.items():
-        try:
-            path = fn()
-        except Exception as e:  # noqa: BLE001
-            log.warning("%s: figure %s failed: %s", label, key, e)
-            plots.plt.close("all")      # the failed figure is still open
-            continue
-        if path is not None:            # no imagery for fov_map
-            files[key] = path.name
-    return files
-
-
-def _save_masks_png(ctx: Context, path: Path) -> Path:
-    import matplotlib.pyplot as plt
-    m = ctx.masks
-    base = ctx.rgb[len(ctx.rgb) // 2].astype(float) / 255
-    over = base.copy()
-    over[m.sky] = 0.5 * over[m.sky] + 0.5 * np.array([0.15, 0.49, 0.88])
-    over[m.water] = 0.5 * over[m.water] + 0.5 * np.array([0.0, 0.72, 0.58])
-    over[m.overlay] = 0.3 * over[m.overlay]
-    over[m.static_sat] = [0.93, 0.27, 0.28]
-    fig, ax = plt.subplots(1, 2, figsize=(10, 3.9))
-    ax[0].imshow(over)
-    ax[0].set_title(f"sky (blue) / water (aqua) / overlay (dark) / static-saturated (red) — {m.seg_source}")
-    ax[1].imshow((ctx.shading.reference / ctx.shading.reference.max()) ** (1 / 2.2), cmap="gray")
-    ax[1].set_title("lit reference (sunlit appearance)")
-    for a in ax:
-        a.set_xticks([])
-        a.set_yticks([])
-        a.grid(False)
-    fig.tight_layout()
-    fig.savefig(path, dpi=110)
-    plt.close(fig)
-    return path

@@ -49,6 +49,8 @@ hivis-orient summarize
 hivis-orient run --cams terrain_cameras.txt --no-dem           # skip E7 (no 3DEP requests)
 hivis-orient --output-dir outputs_cw evaluate                  # score the fusion with calibrations hidden
 hivis-orient --output-dir outputs_cw fit-reliability           # refit fusion/reliability.json
+hivis-orient height IL_Lick_Creek_near_Woodside                # camera height, from the finished orientation
+hivis-orient horizon IL_Lick_Creek_near_Woodside               # check the pitch against sky and water
 ```
 
 `terrain_cameras.txt` lists mountain and volcano cameras with sky in view, used to exercise E7.
@@ -224,14 +226,14 @@ Reviews are written to `reviews/orientation_reviews.csv`. A flag-only row (no az
 
 ## Camera height and horizon check
 
-Two tools run on finished orientation results. Both read `orientation.json` and the frame manifest from `--source` (default `outputs_all`, then `--fallback`, default `outputs_final`), download a few clear midday frames into `data/cache/height_frames`, and segment sky and water on median images. Where `reviews/orientation_reviews.csv` has a reviewed azimuth or position, it replaces the pipeline's.
+Two tools run on finished orientation results. Both read the finished results in `--output-dir` (or `--source`; `--fallback` names a second directory for cameras without a finished result in the first) and the frame manifest, download a few clear midday frames into `data/cache/height_frames`, and segment sky and water on median images. Where `reviews/orientation_reviews.csv` has a reviewed azimuth or position, it replaces the pipeline's.
 
 ```bash
-python -m hivis_orient.height --out outputs_height CAM_ID ...          # or --cams FILE
-python -m hivis_orient.horizon_check --out outputs_horizon CAM_ID ...
+hivis-orient --output-dir outputs_all height CAM_ID ...        # or --cams FILE; writes outputs_all_height
+hivis-orient --output-dir outputs_all horizon CAM_ID ...       # writes outputs_all_horizon
 ```
 
-### Camera height (`hivis_orient.height`)
+### Camera height (`hivis-orient height`)
 
 Estimates the height of the camera above the ground where it is mounted. This is a prototype: treat its heights as provisional.
 
@@ -245,7 +247,7 @@ Estimates the height of the camera above the ground where it is mounted. This is
 
 Writes `height.json` and `height_fit.png` per epoch, and `height_summary.csv`. Rerunning some cameras into the same `--out` replaces their rows in the summary and keeps the others; the horizon check does the same.
 
-### Horizon check (`hivis_orient.horizon_check`)
+### Horizon check (`hivis-orient horizon`)
 
 Bounds the pitch error of a camera model from the image itself, using the central columns of the image, where the lens model matters least:
 
