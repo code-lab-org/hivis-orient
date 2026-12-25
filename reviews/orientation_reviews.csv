@@ -1,7 +1,7 @@
 camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note,flag
-ID_Portneuf_River_at_Pocatello,,67.5,22.5,,,manual review of the image and the 1 m DEM,2026-12-23,"ENE across the channel from the west levee; the pipeline's 244 deg is the 180 deg flip; the water/DEM shoreline match peaks at 60-80 deg",
-MI_Detroit_River_at_Fort_Wayne_at_Detroit,,86,5,,,image check (landmark and sun),2026-12-23,"confirms the pipeline (class A): the Ambassador Bridge (bearing 46 deg from the gauge) is at the left edge of the 81 deg view; sun glitter at frame centre at 10:45 EDT on 2026-07-12 (sun az 106 deg). The description's 'looking north' is wrong: the view is east across the river toward Windsor",
-NE_Platte_River_at_North_Bend,,243,5,,,image check (sun in frame),2026-12-23,"confirms the pipeline (class A): the sun (az 238 deg, el 20 deg) is just left of frame centre at 16:15 CST on 2026-02-27; the view is upstream along the river (WSW), not north as the description says",
+ID_Portneuf_River_at_Pocatello,,67.5,22.5,,,manual review of the image and the 1 m DEM,2026-12-25,"ENE across the channel from the west levee; the pipeline's 244 deg is the 180 deg flip; the water/DEM shoreline match peaks at 60-80 deg",ok
+MI_Detroit_River_at_Fort_Wayne_at_Detroit,,86,5,42.298423,-83.092986,image check (landmark and sun),2026-12-25,"confirms the pipeline (class A): the Ambassador Bridge (bearing 46 deg from the gauge) is at the left edge of the 81 deg view; sun glitter at frame centre at 10:45 EDT on 2026-07-12 (sun az 106 deg). The description's 'looking north' is wrong: the view is east across the river toward Windsor",ok
+NE_Platte_River_at_North_Bend,,243,5,41.451953,-96.774855,image check (sun in frame),2026-12-25,"confirms the pipeline (class A): the sun (az 238 deg, el 20 deg) is just left of frame centre at 16:15 CST on 2026-02-27; the view is upstream along the river (WSW), not north as the description says",ok
 AK_Anchor_River_at_Anchor_Point,,190.6,5,59.772374,-151.836427,visual review (review page),2026-12-23,,ok
 AK_Anchor_R_at_Anchor_Point_Downstream_of_Bridge_910,,224.4,22.5,59.771977,-151.836666,visual review (review page),2026-12-23,,wrong
 AK_Anchor_River_near_Anchor_Point,epoch0,183.6,22.5,59.746932,-151.754183,visual review (review page),2026-12-23,,wrong
@@ -30,3 +30,15 @@ TX_Pond_Ck_at_Sh_53_nr_Rosebud,,110.2,22.5,,,visual review (review page),2026-12
 TX_Clear_Fk_Trinity_Rv_nr_Benbrook,,53.2,22.5,,,visual review (review page),2026-12-23,,wrong
 MI_Manistee_River_near_Grayling,,135.4,5,44.693043,-84.847417,visual review (review page),2026-12-23,,ok
 MI_Manistee_River_near_Grayling_Fish_Camera,,103,5,44.693055,-84.847434,visual review (review page),2026-12-23,,ok
+AK_Salcha_River_near_Salchaket,,,,64.469173,-146.931069,visual review (review page),2026-12-25,,wrong
+CA_Sacramento_River_at_Freeport,epoch1,135.2,5,38.455597,-121.502297,visual review (review page),2026-12-25,,wrong
+CA_Sacramento_River_at_Freeport,epoch2,,,38.455590,-121.502277,visual review (review page),2026-12-25,,wrong
+KS_Big_Blue_R_nr_Manhattan,,82.6,5,39.237693,-96.571255,visual review (review page),2026-12-25,,wrong
+MN_Minnesota_River_near_Jordan_UPSTREAM,,303,18,44.692716,-93.642350,visual review (review page),2026-12-25,,wrong
+MN_Thief_River_near_Thief_River_Falls,epoch0,103.9,5,48.185897,-96.169923,visual review (review page),2026-12-25,,ok
+MN_Thief_River_near_Thief_River_Falls,epoch1,102.9,5,48.186042,-96.169971,visual review (review page),2026-12-25,,ok
+MN_Thief_River_near_Thief_River_Falls,epoch2,102,22.5,48.185999,-96.169982,visual review (review page),2026-12-25,,ok
+NJ_North_Branch_Rancocas_Creek_at_Pemberton,,248.2,5,39.970315,-74.684342,visual review (review page),2026-12-25,,ok
+NM_Rio_Ruidoso_at_Hollywood,,,,,,visual review (review page),2026-12-25,,unsure
+TX_Cottonwood_Ck_at_E_Beltline_Rd_nr_Wilmer,,269.5,22.5,,,visual review (review page),2026-12-25,,ok
+AK_WILLOW_C_NR_WILLOW_AK,,241,22.5,61.779513,-149.888524,visual review (review page),2026-12-25,,ok

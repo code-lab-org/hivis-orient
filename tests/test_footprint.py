@@ -124,6 +124,20 @@ def test_view_uses_fitted_heights_and_widens_a_wrong_horizon(tmp_path):
     assert (view.height, src) == (fp.HEIGHT_M, "assumed") and view.pitch_sd == view.roll_sd == 5.0
 
 
+def test_the_map_says_whose_position_it_uses(tmp_path, monkeypatch):
+    monkeypatch.setattr("hivis_orient.report.basemap.imagery_patch", lambda *a, **k: None)
+    ep, s = _finished(tmp_path), Settings(data_dir=tmp_path / "d", output_dir=tmp_path / "out")
+    labels = []
+    monkeypatch.setattr("matplotlib.axes.Axes.scatter", lambda *a, label=None, **k: labels.append(label))
+    review = {"azimuth_deg": None, "azimuth_tol_deg": 22.5, "lat": 40.001, "lng": -90.0, "flag": "wrong"}
+    for r, sd in ((None, fp.POSITION_SD_M), (review, fp.REVIEWED_POSITION_SD_M)):
+        monkeypatch.setattr(fp.reviews, "lookup", lambda cam, epoch, r=r: r)
+        view, lat, lon, _ = fp.view_of(ep)
+        assert (lat, view.position_sd) == (r["lat"] if r else 40.0, sd)
+        fp._figure(fp.footprint(view, 100.0, 5.0), lat, lon, view.placed, "", tmp_path / "f.png", s)
+    assert labels == ["published position", "reviewed position"]
+
+
 def test_analyze_writes_the_map(tmp_path, monkeypatch):
     monkeypatch.setattr("hivis_orient.report.basemap.imagery_patch", lambda *a, **k: None)
     _finished(tmp_path)

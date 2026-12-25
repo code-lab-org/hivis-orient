@@ -81,6 +81,7 @@ class View:
     height: float               # above the plane (m)
     height_log_sd: float
     position_sd: float          # per axis (m)
+    placed: bool = False        # the position is a reviewer's, not the published one
 
 
 @dataclass
@@ -215,7 +216,8 @@ def view_of(ep: FinishedEpoch, heights: Path | None = None, level: dict | None =
         log_sd = float(np.log(h["H_hi"] / h["H_lo"]) / 2)
     sd = lambda k, default: float(est.get(k) if est.get(k) is not None else default)   # noqa: E731
     return (View(cam, grid, p, max(sd("elevation_sd_deg", 8.0), off), max(sd("roll_sd_deg", 3.0), off),
-                 sd("hfov_sd_deg", 10.0), height, log_sd, REVIEWED_POSITION_SD_M if placed else POSITION_SD_M),
+                 sd("hfov_sd_deg", 10.0), height, log_sd, REVIEWED_POSITION_SD_M if placed else POSITION_SD_M,
+                 placed is not None),
             lat, lon, src)
 
 
@@ -314,7 +316,7 @@ def _write(fp: Footprint, lat: float, lon: float, props: dict, odir: Path) -> No
                   "best_estimate": fp.best[i, j]}).to_csv(odir / "footprint_cells.csv", index=False)
 
 
-def _figure(fp: Footprint, lat: float, lon: float, title: str, path: Path, settings: Settings) -> None:
+def _figure(fp: Footprint, lat: float, lon: float, placed: bool, title: str, path: Path, settings: Settings) -> None:
     from .report import plots
     from .report.basemap import imagery_patch
     plt = plots.plt
@@ -333,7 +335,8 @@ def _figure(fp: Footprint, lat: float, lon: float, title: str, path: Path, setti
     de, dn, r = fp.disk()
     t = np.linspace(0, 2 * np.pi, 100)
     ax.plot(de + r * np.cos(t), dn + r * np.sin(t), color="white", lw=1.5, ls="--", label="equal-area disk")
-    ax.scatter([0], [0], s=40, color="white", edgecolor=plots.TEXT, zorder=5, label="published position")
+    ax.scatter([0], [0], s=40, color="white", edgecolor=plots.TEXT, zorder=5,
+               label="reviewed position" if placed else "published position")
     ax.set_xlim(-half, half)
     ax.set_ylim(-half, half)
     ax.set_xlabel("east (m)")
@@ -376,7 +379,7 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
             odir = out / cam_id / ep.name
             odir.mkdir(parents=True, exist_ok=True)
             _write(fp, lat, lon, {k: v for k, v in row.items() if k != "seconds"}, odir)
-            _figure(fp, lat, lon, f"{cam_id} {ep.name}: class {row['confidence']}, {row['status']}",
+            _figure(fp, lat, lon, view.placed, f"{cam_id} {ep.name}: class {row['confidence']}, {row['status']}",
                     odir / "footprint.png", settings)
         except Exception as e:  # noqa: BLE001 - report and continue
             log.exception("%s %s failed", cam_id, ep.name)
