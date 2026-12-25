@@ -41,6 +41,7 @@ from .fusion.posterior import (AGREE_NATS, INFO_MIN, _ll_at, fuse)
 from .fusion.reliability import (CurveParams, DirectiveParams, GeometryCorrection, Reliability,
                                  aspect_class, context_bin)
 from .geometry.circular import angdiff, credible_arc, information, posterior, smooth_ll, vonmises_ll
+from .report.writer import POSTERIOR_KEY
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +113,7 @@ def load_epochs(sources: list[Path], use_reviews: bool = True, need_curves: bool
             if npz.exists():
                 z = np.load(npz)
                 e.grid = z["grid"]
-                e.curves = {k: z[k].astype(float) for k in z.files if k != "grid"}
+                e.curves = {k: z[k].astype(float) for k in z.files if k not in ("grid", POSTERIOR_KEY)}
             e.truth, e.truth_source, e.truth_tol = _truth(d, cam_id, ep, use_reviews)
             e7 = d.get("evidence", {}).get("E7_skyline_dem", {})
             if e.truth_source == "calibration" and e7.get("geometry_from") == "calibration":

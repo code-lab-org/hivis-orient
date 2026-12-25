@@ -1,7 +1,7 @@
 """The commands that run on finished results: which cameras, and which directories (no network)."""
 import pytest
 
-from hivis_orient import cli, finished, height, horizon_check
+from hivis_orient import cli, finished, footprint, height, horizon_check
 
 
 def _epoch(root, cam, status=None):
@@ -15,13 +15,14 @@ def _epoch(root, cam, status=None):
 @pytest.fixture
 def calls(monkeypatch):
     seen = []
-    for module in (height, horizon_check):
+    for module in (height, horizon_check, footprint):
         monkeypatch.setattr(module, "run", lambda *a, _n=module.__name__, **k: seen.append((_n, a, k)))
     return seen
 
 
 @pytest.mark.parametrize("command,module,suffix", [("height", height, "_height"),
-                                                   ("horizon", horizon_check, "_horizon")])
+                                                   ("horizon", horizon_check, "_horizon"),
+                                                   ("footprint", footprint, "_footprint")])
 def test_directories_follow_the_output_dir(tmp_path, calls, command, module, suffix):
     src = tmp_path / "outputs_x"
     _epoch(src, "A")
@@ -32,7 +33,7 @@ def test_directories_follow_the_output_dir(tmp_path, calls, command, module, suf
     assert not settings.progress
 
 
-@pytest.mark.parametrize("module", [height, horizon_check])
+@pytest.mark.parametrize("module", [height, horizon_check, footprint])
 def test_python_m_form_is_the_same_command(tmp_path, monkeypatch, calls, module):
     monkeypatch.setenv("HIVIS_DATA_DIR", str(tmp_path / "d"))
     monkeypatch.setenv("HIVIS_OUTPUT_DIR", str(tmp_path / "o"))

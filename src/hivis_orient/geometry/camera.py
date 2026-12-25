@@ -71,6 +71,13 @@ def rotation(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
                      [sp * ct, cp * ct, st]])
 
 
+def angles_from_rotation(r: np.ndarray) -> tuple[float, float, float]:
+    """(yaw, pitch, roll) in degrees of a world->camera rotation (inverse of :func:`rotation`)."""
+    yaw, pitch = (float(x) for x in az_el(r[2]))
+    level = rotation(yaw, pitch, 0.0)
+    return yaw, pitch, float(np.degrees(np.arctan2(-(r[0] @ level[1]), r[0] @ level[0])))
+
+
 def undistort_radius(rd, k1: float) -> np.ndarray:
     """Undistorted normalised radius r_n = r_d / (1 + k1 r_d^2) (division model).
 

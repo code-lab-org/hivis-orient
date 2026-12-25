@@ -279,6 +279,15 @@ def cmd_horizon(args, s: Settings):
     run(*_finished_args(args, s, "_horizon"), workers=args.workers)
 
 
+def cmd_footprint(args, s: Settings):
+    """Probability maps of the ground each camera sees (see hivis_orient.footprint)."""
+    from .footprint import CELL_M, MAX_RANGE_M, run
+    cams, s, source, fallback, out = _finished_args(args, s, "_footprint")
+    heights = Path(args.heights).resolve() if args.heights else source.with_name(source.name + "_height") / "height_summary.csv"
+    run(cams, s, source, fallback, out, workers=args.workers, heights=heights,
+        max_range_m=args.max_range or MAX_RANGE_M, cell_m=args.cell or CELL_M, checks=not args.no_checks)
+
+
 # ------------------------------------------------------------------ the parser
 def _options(add) -> argparse.ArgumentParser:
     """A set of options shared by several commands (used as their parent parser)."""
@@ -303,7 +312,8 @@ def _analysis_options(add):
 def _finished_options(add):
     add("--source", help="directory with the finished results (default: --output-dir)")
     add("--fallback", help="second directory, for cameras without a finished result in the first")
-    add("--out", help="directory to write (default: the source directory's name with _height or _horizon added)")
+    add("--out", help="directory to write (default: the source directory's name with _height,"
+                        " _horizon or _footprint added)")
     add("--workers", type=int, default=4, help="camera processes in parallel")
 
 
@@ -360,6 +370,13 @@ def _parser() -> argparse.ArgumentParser:
         help="bound the water level by the lidar water surface only, not the NWIS gauge")
     command("horizon", cmd_horizon, "check the pitch of finished orientations against sky and water",
             [cameras, finished])
+    add = command("footprint", cmd_footprint, "maps of the ground each camera sees, with probabilities",
+                  [cameras, finished])
+    add("--max-range", type=float, help="farthest ground that counts, in metres (default: 100)")
+    add("--cell", type=float, help="cell size of the map in metres (default: 5)")
+    add("--heights", help="height_summary.csv with fitted heights (default: the one in the source directory's "
+                          "_height directory, if any)")
+    add("--no-checks", action="store_true", help="do not compare the camera models with the photos (no downloads)")
 
     command("summarize", cmd_summarize, "collect outputs into summary.csv")
     add = command("fit-reliability", cmd_fit_reliability, "fit the fusion's reliability table from saved results")
