@@ -5,7 +5,9 @@ statistical curve is first calibrated by its fitted reliability (fusion/reliabil
 tempered, widened by its systematic error, and mixed with a flat outlier share, so that
 no single module can be both confidently and wrongly decisive.
 If the sun/glint calibration is accepted it contributes a von Mises term with its fitted
-standard deviation, and it supplies pitch/roll/HFOV; otherwise those come from E6.
+standard deviation, and it supplies pitch/roll/HFOV; otherwise those come from E6. An
+orientation carried over from a calibrated epoch of the same camera (fusion/transfer.py) does
+the same for an epoch without a calibration of its own.
 
 The yaw has two parts that the modules constrain differently: the *axis* of view and the
 *sense* along it. E5 (shadow vanishing points) is exactly 180-degree symmetric: it can
@@ -21,6 +23,7 @@ Confidence classes
      at most 120 deg wide. Before these rules, class B was in practice "E4 says so": E5
      agreed with either sense, and E4's shadow cue chose the wrong one in two thirds of
      the sun-calibrated cameras (median error of reviewed B results: 134 deg).
+     Also B: an orientation carried over from a class A epoch of the camera
   C  otherwise (weak image evidence; result driven by the prior or by one cue)
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ from ..evidence.base import Evidence, GeometryPrior
 from ..geometry.circular import angdiff, circ_mean, credible_arc, information, posterior
 from .calibrate import CalibResult
 from .reliability import Reliability, context_bin, load
+from .transfer import CHECK_DEG, NAME, Carried
 
 INFO_MIN = 0.3        # nats: a module counts as informative above this
 AGREE_NATS = 2.0      # a module agrees if the result lies within this many nats of its maximum
@@ -133,14 +137,17 @@ class Estimate:
 
 def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
          prior: GeometryPrior, use_prior: bool = True, reliability: Reliability | None = None,
-         context: dict | None = None) -> Estimate:
+         context: dict | None = None, carried: Carried | None = None) -> Estimate:
     """Combine the evidence modules and the sun/glint calibration. The inputs are not modified;
     the likelihoods actually summed are returned in ``Estimate.evidence``. ``context`` holds
-    the epoch's scene features, which choose each module's reliability bin."""
+    the epoch's scene features, which choose each module's reliability bin. ``carried`` is the
+    orientation from a calibrated epoch of the camera: used where this epoch has no accepted
+    calibration, and compared with the calibration where it has one."""
     rel = reliability or load()
     evidence = [calibrated(e, grid, rel, context) for e in evidence]
     is_cal = calib is not None and calib.accepted
     cal_ev = None if calib is None else calib.evidence(grid)
+    use_carried = carried is not None and not is_cal
     data_ev = [e for e in evidence if e.available and e.ll_yaw is not None and not e.is_prior]
     prior_ev = [e for e in evidence if e.available and e.ll_yaw is not None and e.is_prior]
 
@@ -162,6 +169,20 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
         pitch, roll, hfov = calib.camera.pitch, calib.camera.roll, calib.camera.hfov
         psd, rsd, hsd = (calib.sd.get(k, np.nan) for k in ("pitch", "roll", "hfov"))
         geo_src = "sun_glint_calibration"
+        if carried is not None and angdiff(carried.camera.yaw, calib.camera.yaw) > max(CHECK_DEG, 3 * carried.sd["yaw"]):
+            flags.append(f"calibration yaw {calib.camera.yaw:.0f} contradicts epoch {carried.source}, whose "
+                         f"calibration gives {carried.camera.yaw:.0f} for this view")
+    elif use_carried:
+        if data_ev and information(ll_data_only) > INFO_MIN and \
+                _ll_at(ll_data_only, grid, carried.camera.yaw) < -2 * AGREE_NATS:
+            flags.append(f"orientation carried over from epoch {carried.source} ({carried.camera.yaw:.0f}) disagrees "
+                         f"with statistical cues ({grid[int(np.argmax(ll_data_only))]:.0f})")
+        ll += carried.evidence(grid).ll_yaw
+        pitch, roll, hfov = carried.camera.pitch, carried.camera.roll, carried.camera.hfov
+        psd, rsd, hsd = (carried.sd[k] for k in ("pitch", "roll", "hfov"))
+        geo_src = "carried_calibration"
+        flags.append(f"orientation carried over from epoch {carried.source} by matching the scenery "
+                     f"(turned {carried.turn_deg:.0f} deg)")
     else:
         pitch, psd, roll, rsd, hfov, hsd = (prior.pitch, prior.pitch_sd, prior.roll, prior.roll_sd,
                                             prior.hfov, prior.hfov_sd)
@@ -208,6 +229,9 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
     if cal_ev is not None:
         modules[cal_ev.name] = cal_ev.summary(grid)
         evidence.append(cal_ev)
+    if carried is not None:
+        modules[NAME] = carried.evidence(grid).summary(grid)
+        evidence.append(carried.evidence(grid))
 
     width95 = (hi95 - lo95) % 360 + (grid[1] - grid[0])
     if is_cal:
@@ -218,6 +242,8 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
             conf = "B"
             flags.append(f"sun/glint calibration marginal ({calib.n_inliers} inliers vs null {nm}) and "
                          "uncorroborated; verify sun_track_overlay.png visually")
+    elif use_carried:
+        conf = "B"
     elif (informative_agree >= 2 and sense_for >= 1 and not sense_against and pf <= P_FLIP_MAX
           and width95 <= 120):
         conf = "B"
@@ -227,7 +253,7 @@ def fuse(grid: np.ndarray, evidence: list[Evidence], calib: CalibResult | None,
         if informative_agree >= 2 and (sense_for == 0 or pf > P_FLIP_MAX):
             flags.append(f"axis supported but the direction is uncertain (p_opposite {pf:.2f}); "
                          f"check whether the view is {(yaw + 180) % 360:.0f} deg")
-    if information(ll_data_only) < INFO_MIN and not is_cal:
+    if information(ll_data_only) < INFO_MIN and not is_cal and not use_carried:
         flags.append("image evidence weak; azimuth mainly from metadata prior" if prior_ev and use_prior
                      else "image evidence weak")
 

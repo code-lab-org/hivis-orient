@@ -25,6 +25,7 @@ SLOTS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4
 MODULE_COLOR = {  # fixed identity -> slot
     "E1_metadata_prior": SLOTS[0],
     "E2E3_sun_glint_calibration": SLOTS[1],
+    "carried_calibration": SLOTS[5],
     "E4_illumination_stats": SLOTS[2],
     "E5_shadow_vp": SLOTS[3],
     "E7_skyline_dem": SLOTS[4],

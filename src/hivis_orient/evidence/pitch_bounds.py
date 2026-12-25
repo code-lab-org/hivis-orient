@@ -14,6 +14,9 @@ skyline) make the steep bound weaker, never wrong; segmentation errors in a few 
 move it. :func:`check` tests a finished camera model against its terrain horizon (the horizon
 check, :mod:`hivis_orient.horizon_check`), :func:`yaw_free_bounds` a pitch whose yaw is not
 known yet (:mod:`hivis_orient.evidence.gravity`).
+
+:func:`level_check` applies the same two limits to every column rather than to the median of the
+central ones, so it also finds a horizon that is tilted (a wrong roll) but right in the middle.
 """
 from __future__ import annotations
 
@@ -29,6 +32,9 @@ MIN_COLUMNS = 15
 TOL_DEG = 0.5             # a bound beyond this marks the pitch as too steep / too shallow
 CONFLICT_DEG = 2.0        # bounds crossing by more than this conflict (mask or model trouble);
                           # crossing by less, they pin the correction down (skyline at the horizon)
+LEVEL_TOL_DEG = 2.0       # level_check: sky this far below the horizon, or water above it, ...
+LEVEL_SHARE = 0.25        # ... in this share of the columns marks the horizon as wrong
+LEVEL_COLUMNS = 0.1       # columns it needs, as a fraction of the image width
 DIP_DEG = 0.2             # dip of the sea-level horizon from H_MAX_M (0.18 deg): no sky can be lower
 
 
@@ -100,6 +106,42 @@ def yaw_free_bounds(sky: np.ndarray, water: np.ndarray, overlay: np.ndarray, pit
     conflict = lo is not None and hi is not None and lo > hi + CONFLICT_DEG
     return {"pitch_min_deg": None if lo is None else round(lo, 2),
             "pitch_max_deg": None if hi is None else round(hi, 2), "conflict": bool(conflict)}
+
+
+def level_check(cam, sky: np.ndarray, water: np.ndarray, overlay: np.ndarray) -> dict:
+    """Whether the camera model puts sky below, or water above, any possible horizon.
+
+    ``share`` is the part of the image's columns that break either limit by more than
+    LEVEL_TOL_DEG, ``worst_deg`` how far the worst tenth of the columns is beyond it. ``ok`` is
+    None where too few columns show a skyline or the top of the water to tell."""
+    h, w = sky.shape
+    u, v = extract_skyline(sky, overlay)
+    cols = np.flatnonzero(water.any(axis=0))
+    sides = {"sky": (u, v, -1.0, -DIP_DEG),
+             "water": (cols + 0.5, water[:, cols].argmax(axis=0).astype(float), 1.0, 0.0)}
+    out: dict = {"ok": None}
+    for name, (uu, vv, sign, limit) in sides.items():
+        if len(uu) < LEVEL_COLUMNS * w:
+            continue
+        _, el = az_el(cam.pixel_rays(np.column_stack([uu, vv])))
+        over = sign * (el[np.isfinite(el)] - limit)          # deg beyond the limit
+        if over.size < LEVEL_COLUMNS * w:
+            continue
+        bad = float((over > LEVEL_TOL_DEG).mean()) >= LEVEL_SHARE
+        out[name] = {"share": round(float((over > LEVEL_TOL_DEG).mean()), 2),
+                     "worst_deg": round(float(np.percentile(over, 90)), 1)}
+        out["ok"] = (out["ok"] is not False) and not bad
+    return out
+
+
+def level_flag(check: dict) -> str | None:
+    """The warning for a failed :func:`level_check`."""
+    if check["ok"] is not False:
+        return None
+    name = max((k for k in ("sky", "water") if k in check), key=lambda k: check[k]["share"])
+    c = check[name]
+    return (f"horizon looks wrong: {name} up to {c['worst_deg']:.0f} deg {'below' if name == 'sky' else 'above'} "
+            f"level in {100 * c['share']:.0f}% of the columns (pitch or roll off)")
 
 
 def verdict(c_min: float | None, c_max: float | None) -> str:

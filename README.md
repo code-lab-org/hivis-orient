@@ -51,6 +51,7 @@ hivis-orient --output-dir outputs_cw evaluate                  # score the fusio
 hivis-orient --output-dir outputs_cw fit-reliability           # refit fusion/reliability.json
 hivis-orient height IL_Lick_Creek_near_Woodside                # camera height, from the finished orientation
 hivis-orient horizon IL_Lick_Creek_near_Woodside               # check the pitch against sky and water
+hivis-orient footprint IL_Lick_Creek_near_Woodside             # map the ground it sees, with probabilities
 ```
 
 `terrain_cameras.txt` lists mountain and volcano cameras with sky in view, used to exercise E7.
@@ -101,7 +102,7 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 ## Pipeline
 
 1. **Sampling** (`ingest/sampler.py`): about 2 clearest days per month and about 1 overcast day per season within the lookback window, ranked by Open-Meteo cloud cover and direct-radiation fraction. All daylight frames on those days are used, at ≥10 min spacing.
-2. **View epochs** (`ingest/epochs.py`): per-day median images are aligned with ORB + RANSAC similarity transforms. A shift >2% of the width, rotation >1° or scale change >2% starts a new epoch (camera bumped or re-aimed). A changed image size also starts one. Each epoch is analysed separately.
+2. **View epochs** (`ingest/epochs.py`): per-day median images are aligned with ORB + RANSAC similarity transforms. A shift >2% of the width, rotation >1° or scale change >2% starts a new epoch (camera bumped or re-aimed). A changed image size also starts one. Each epoch is analysed separately; an epoch without a calibration can take its orientation from one that has it (`fusion/transfer.py`, below).
 3. **Preprocessing**:
    - a mask for the burned-in overlay and logo
    - a mask for statically saturated pixels
@@ -142,11 +143,15 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
    - The yaw has an **axis** and a **sense** (which way along the axis), and the modules constrain them differently. E5 is axial: it supports the axis only. For every other module, `sense_margin_nats` in `modules_vs_final` is how much it prefers the result to the opposite direction. `p_opposite_direction` in the estimate is the posterior mass within 45° of the opposite direction.
    - Confidence classes:
      - **A**: the sun/glint geometric calibration was accepted. A marginal fit, with fewer than twice the permutation-null inliers, also needs an image cue that agrees within 30°; otherwise it is reported as B and flagged.
-     - **B**: two or more informative image cues agree with the result (E5 on the axis); at least one non-axial image cue prefers this direction to the opposite one by 1 nat and none prefers the opposite; `p_opposite_direction` ≤ 0.1; and the 95% interval is ≤ 120° wide. Under the earlier rule (any two agreeing cues), 270 of 281 class-B epochs in the batch were E4 + E5. E5 agrees with either direction, and E4's shadow term chose the wrong one on two thirds of the sun-calibrated cameras, so the median error of the reviewed class-B results was 134°.
+     - **B**: the orientation was carried over from a class A epoch of the same camera (below); or two or more informative image cues agree with the result (E5 on the axis); at least one non-axial image cue prefers this direction to the opposite one by 1 nat and none prefers the opposite; `p_opposite_direction` ≤ 0.1; and the 95% interval is ≤ 120° wide. Under the earlier rule (any two agreeing cues), 270 of 281 class-B epochs in the batch were E4 + E5. E5 agrees with either direction, and E4's shadow term chose the wrong one on two thirds of the sun-calibrated cameras, so the median error of the reviewed class-B results was 134°.
      - **C**: weak or ambiguous image evidence. When the axis is supported but the direction is not, the result is flagged with the opposite azimuth to check.
    - **Reviewed positions** (`--reviewed-positions`, off by default): the camera position from `reviews/orientation_reviews.csv`, where there is one, replaces the NIMS position for the flow bearing, the river-in-view term and E7. A camera with no reviewed position of its own takes that of a camera with the same NIMS coordinates (within 5 m), typically two cameras given the gauge's coordinates. Only positions are taken from reviews, never azimuths.
 
 ## Outputs
+
+**Orientation carried between epochs** (`fusion/transfer.py`). Where one epoch of a camera is class A and another has no accepted calibration, SIFT features of their day medians are matched (burned-in text masked) and turned into rays with the calibrated lens. A turn of the camera is a single rotation of all these rays. Up to 40 pairs of days are compared, half the closest in time and half in season. The rotation is used only if at least 3 pairs with 60 matches in total agree within 2°, and these outnumber the matches of the pairs that disagree by 2 to 1. The epoch then gets its yaw, pitch, roll and lens from the calibrated one, with an error of at least 1.5°, `geometry_source` `carried_calibration` and class B. Between two calibrated epochs the same comparison is a check, and a difference of more than 5° is flagged. On Sacramento, Fox and Trinity Rivers (six transfers between class A epochs) it agrees with the independent calibrations to within 2.5°. A camera that was moved to another place, or got another lens, is not covered beyond the matches then failing to agree.
+
+**Level check** (`pitch_bounds.level_check`, in `orientation.json`): the final camera model must not put sky below, or water above, any possible horizon. Where it does by more than 2° in at least a quarter of the image's columns, the epoch is flagged "horizon looks wrong". Unlike the horizon check below it looks at the whole width, so it finds a wrong roll. The class is unchanged.
 
 `outputs/{camId}/epoch{k}/`:
 
@@ -157,7 +162,7 @@ All requests are cached under `data/`, throttled, and sent with a generic User-A
 - `skyline_match.png`: the 3DEP horizon projected with E7's best fit over a median frame, plus the horizon profile with the fitted skyline rays.
 - `fov_map.png`: view wedge and 95% interval on USGS orthoimagery, with the NHD downstream bearing.
 - `masks.png`, `sun_glint_inliers.csv`.
-- `likelihoods.npz`: each module's raw yaw curve (before the reliability calibration), and E4's components, on the yaw grid. With `orientation.json`'s `context` (the scene features that choose the reliability bins), it lets the fusion be refitted and re-run offline.
+- `likelihoods.npz`: each module's raw yaw curve (before the reliability calibration), and E4's components, on the yaw grid, and the fused `posterior`. With `orientation.json`'s `context` (the scene features that choose the reliability bins), it lets the fusion be refitted and re-run offline.
 
 Re-analysing a camera removes the results of epochs that the new run no longer finds.
 
@@ -224,13 +229,14 @@ To record a review:
 
 Reviews are written to `reviews/orientation_reviews.csv`. A flag-only row (no azimuth) keeps the pipeline's azimuth. Keyboard: `J`/`K` next and previous, `1`/`2`/`3` flags, `M` map or figure, `Ctrl+Enter` save and next. `#camId/epoch` in the URL opens that epoch. Options are `--port`, `--reviews FILE` and `--no-browser`.
 
-## Camera height and horizon check
+## Camera height, horizon check and footprints
 
 Two tools run on finished orientation results. Both read the finished results in `--output-dir` (or `--source`; `--fallback` names a second directory for cameras without a finished result in the first) and the frame manifest, download a few clear midday frames into `data/cache/height_frames`, and segment sky and water on median images. Where `reviews/orientation_reviews.csv` has a reviewed azimuth or position, it replaces the pipeline's.
 
 ```bash
 hivis-orient --output-dir outputs_all height CAM_ID ...        # or --cams FILE; writes outputs_all_height
 hivis-orient --output-dir outputs_all horizon CAM_ID ...       # writes outputs_all_horizon
+hivis-orient --output-dir outputs_all footprint CAM_ID ...     # writes outputs_all_footprint
 ```
 
 ### Camera height (`hivis-orient height`)
@@ -257,6 +263,17 @@ Bounds the pitch error of a camera model from the image itself, using the centra
 
 Together these bound the correction `c_min ≤ c ≤ c_max` (degrees, added to the pitch). The verdict is consistent, too steep, too shallow, inconsistent (the bounds conflict by more than 2°), or no skyline or water. Writes `horizon.json` and `horizon_check.png` per epoch, and `horizon_summary.csv`.
 
+### Footprint maps (`hivis-orient footprint`)
+
+For simulations that sample the cameras (such as TAT-C observing system simulation experiments), what matters is the ground a camera sees and how far to trust it, not its angles. `footprint` draws 500 camera models from the azimuth posterior, the pitch, roll and field of view with their errors, the height above a level plane, and the position. The share of draws that see a 5 m cell is the probability that the camera sees it. A camera that could face either way gets a two-sided map rather than a wedge that is wrong half the time.
+
+- **Assumptions:** a flat, level plane with nothing in the way: banks, trees and bridges are not modelled. Ground beyond 100 m does not count (`--max-range`), which is the radius TAT-C uses for HIVIS now. The height is a **fitted** one from the `_height` directory if there is one, otherwise 5 m (68%: 3–8 m). Published positions are taken to be good to 15 m per axis, reviewed ones to 5 m; these are assumptions, not measurements.
+- **Per epoch:** `footprint.geojson` (the camera, the best-estimate polygon, the areas seen with probability ≥ 0.25, 0.5 and 0.75, and an equal-area disk), `footprint_cells.csv` (latitude, longitude and probability of each cell) and `footprint.png`.
+- **For all epochs:** `footprints.geojson` (all best-estimate polygons) and `footprint_summary.csv`. `overlap_30m` and the like are the expected share of the footprint that a simulation with cells of that size puts in the right cells, and `min_cell_m` is the smallest size where it reaches 0.8. `disk_latitude`, `disk_longitude` and `disk_radius_m` are for tools that take only a point and a radius.
+- **Checks:** `status` is "check" where the level check (above) fails, where the photo is at least 30% water but the lidar map shows less than 0.3 times as much where the camera should be looking (the position or direction is wrong), or where the camera model sees no ground in range. After a failed water check `min_cell_m` is empty, since the camera may be anywhere nearby. "not fully checked" means that there was too little sky or water in view, or that the frames were not available. `--no-checks` skips the frames.
+
+On 20 class A epochs with their calibration hidden, the maps are roughly calibrated: cells given 10–20% were seen 14% of the time, and cells given over 80% at least 95%. Their Brier score within 100 m is 0.12, against 0.23 for the best-estimate wedge alone and 0.79 for the full 100 m disk. Position and height errors were simulated in this test from the same assumptions, so it tests only the direction and lens. Typically, a class A footprint is usable from 100 m cells and a class C one from 250–500 m cells.
+
 ## Conventions
 
 - Azimuth is in degrees clockwise from **true** north.
@@ -280,6 +297,8 @@ The tests cover:
 - the description and camera-name parsers, and the NHD flow-direction fallback
 - the roll bound under a measured roll prior
 - camera height: synthetic shorelines, the gauge water level, lidar water carving, and the far-shoreline label; NWIS parsing and datum shifts; the TAT-C export
+- carrying an orientation between epochs of synthetic scenery, and declining other scenery
+- footprint maps: a known wedge, a two-sided one, the level and water checks, and the files written
 - the horizon check on a synthetic plain, and its yaw-free pitch bounds catching too steep and too shallow priors
 - the parallel and pruned per-frame stages against plain reference versions, and the request pacing and download limit shared by batch workers
 - the reliability calibration (outlier share bounds a confident curve; unused components left out; E7's own widening kept), the exact axial symmetry of E5, class B needing a direction cue and failing on a contradicting one, the GeoCalib correction, pitch truncation, E1 directive mixtures, which rejected fits ask for re-sampling, the day selection of targeted re-sampling, fitting the table from synthetic known yaws (outlier share recovered, noise rejected, the wrong shadow sign turned off), and reviewed and co-located positions

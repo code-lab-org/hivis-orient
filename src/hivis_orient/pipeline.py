@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -19,10 +19,12 @@ from .api.weather import WeatherClient
 from .config import S3_BASE, Settings
 from .evidence import (gravity, illumination_stats, metadata_prior, shadow_vp, skyline_dem,
                        sun_detect)
-from .evidence.base import Context, Evidence
+from .evidence.base import Context, Evidence, GeometryPrior
+from .evidence.pitch_bounds import level_check, level_flag
 from .fusion.calibrate import CalibResult, build_observations, calibrate
-from .fusion.posterior import fuse
+from .fusion.posterior import Estimate, fuse
 from .fusion.reliability import aspect_class, for_settings
+from .fusion.transfer import Carried, carry
 from .geometry.camera import Camera
 from .geometry.circular import angdiff
 from .ingest.cache import native_size, read_frames, to_gray
@@ -118,6 +120,7 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
                 gi = g.index.to_numpy()
             day_meds[d] = np.median(gray_all[gi], axis=0).astype(np.uint8)
         epochs, ediag = detect_epochs(day_meds, mask=~ov)
+        works = []                                  # (evidence, epoch description, its days)
         for ep in epochs:
             fi = sub.index[sub["date_local"].isin(ep.days)].to_numpy()
             frames = sub.loc[fi].reset_index(drop=True)
@@ -131,14 +134,21 @@ def analyze_camera(cam_id: str, settings: Settings | None = None, use_prior: boo
                 results.append({"camId": cam_id, "epoch": ep_info, "skipped": True})
                 epoch_no += 1
                 continue
-            res = analyze_epoch(cam, settings, frames, rgb_all[fi], tuple(nsize), ov, flow, epoch_no,
-                                use_prior, out_root / f"epoch{epoch_no}", make_plots, resampler=resampler)
+            works.append((epoch_evidence(cam, settings, frames, rgb_all[fi], tuple(nsize), ov, flow, epoch_no,
+                                         resampler=resampler), ep_info, ep.days))
+            epoch_no += 1
+
+        # ---- fuse; epochs without a calibration get it from the ones that have one -----
+        carried = _carry_between(works, day_meds, use_prior, ~ov, settings.cpu_workers)
+        for work, ep_info, _ in works:
+            i = ep_info["index"]
+            res = finish_epoch(work, use_prior, out_root / f"epoch{i}", make_plots, carried.get(i))
             res["epoch"] = ep_info
             res["sampling"] = msum
             res["epoch_detection"] = ediag
-            write_json(out_root / f"epoch{epoch_no}" / "orientation.json", res)
+            write_json(out_root / f"epoch{i}" / "orientation.json", res)
             results.append(res)
-            epoch_no += 1
+    results.sort(key=lambda r: r["epoch"]["index"])
     analysed = {r["epoch"]["index"] for r in results if not r.get("skipped")}
     if analysed:
         _remove_stale_epochs(out_root, analysed)
@@ -163,11 +173,48 @@ def _remove_stale_epochs(out_root: Path, current: set[int]) -> None:
             d.rmdir()
 
 
-def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.ndarray,
-                  native_size: tuple[int, int], overlay: np.ndarray, flow, epoch_no: int,
-                  use_prior: bool, out_dir: Path, make_plots: bool, resampler=None) -> dict:
+@dataclass
+class EpochEvidence:
+    """What :func:`epoch_evidence` finds in one view epoch, ready to fuse."""
+    ctx: Context
+    prior: GeometryPrior
+    e1: Evidence
+    e2: Evidence
+    e3: Evidence
+    e4: Evidence
+    e5: Evidence
+    e6: Evidence
+    e7: Evidence
+    calib: CalibResult
+    context: dict
+
+    def fuse(self, use_prior: bool, carried: Carried | None = None) -> Estimate:
+        return fuse(self.ctx.grid, [self.e1, self.e4, self.e5, self.e7], self.calib, self.prior,
+                    use_prior=use_prior, reliability=self.ctx.reliability, context=self.context, carried=carried)
+
+
+def _carry_between(works: list, day_meds: dict, use_prior: bool, mask: np.ndarray, workers: int) -> dict:
+    """{epoch index: orientation carried over from the best-matching class A epoch}."""
+    if len(works) < 2:
+        return {}
+    sources = [w for w in works if w[0].calib.accepted and w[0].fuse(use_prior).confidence == "A"]
+    out: dict[int, Carried] = {}
+    for work, info, days in works:
+        found = [carry(s_info["index"], s.calib, {d: day_meds[d] for d in s_days}, {d: day_meds[d] for d in days},
+                       mask, workers) for s, s_info, s_days in sources if s is not work]
+        found = [c for c in found if c is not None]
+        if found:
+            c = out[info["index"]] = max(found, key=lambda c: c.n_inliers)
+            log.info("%s epoch %d: epoch %d's calibration gives yaw %.1f (%d of %d day pairs agree)",
+                     work.ctx.cam["camId"], info["index"], c.source, c.camera.yaw, c.n_pairs, c.n_compared)
+    return out
+
+
+def epoch_evidence(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.ndarray,
+                   native_size: tuple[int, int], overlay: np.ndarray, flow, epoch_no: int,
+                   resampler=None) -> EpochEvidence:
+    """Everything one view epoch says about its orientation on its own."""
     cam_id = cam["camId"]
-    out_dir.mkdir(parents=True, exist_ok=True)
     ctx = Context(cam=cam, settings=settings, frames=frames, rgb=rgb, native_size=native_size,
                   flow=flow, epoch_index=epoch_no, reliability=for_settings(settings))
     log.info("%s epoch %d: preprocessing (%d frames)", cam_id, epoch_no, len(frames))
@@ -200,28 +247,43 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
         calib, e2, e3 = _resample(ctx, calib, e2, e3, prior, resampler)
     e7 = skyline_dem.run(ctx, calib)   # after calibration: uses its geometry when accepted
     context = epoch_context(ctx, e4, e5, e7)
-    est = fuse(ctx.grid, [e1, e4, e5, e7], calib, prior, use_prior=use_prior,
-               reliability=ctx.reliability, context=context)
-    estd = est.to_dict()
+    return EpochEvidence(ctx, prior, e1, e2, e3, e4, e5, e6, e7, calib, context)
+
+
+def finish_epoch(work: EpochEvidence, use_prior: bool, out_dir: Path, make_plots: bool,
+                 carried: Carried | None = None) -> dict:
+    """Fuse an epoch's evidence, and write its curves and figures to ``out_dir``."""
+    ctx, calib, cam = work.ctx, work.calib, work.ctx.cam
+    e1, e2, e3, e4, e5, e6, e7 = work.e1, work.e2, work.e3, work.e4, work.e5, work.e6, work.e7
+    W, H = ctx.native_size
+    h, w = ctx.rgb.shape[1:3]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    est = work.fuse(use_prior, carried)
     # report the likelihoods as fused (systematic errors applied), plus the calibration
     reported = {e.name: e for e in [e1, e2, e3, e4, e5, e6, e7]} | {e.name: e for e in est.evidence}
 
-    if calib.accepted:
-        final_cam = Camera(est.yaw, calib.camera.pitch, calib.camera.roll, calib.camera.f, W, H,
-                           k1=calib.camera.k1)
+    fitted = calib.camera if calib.accepted else carried.camera if carried is not None else None
+    if fitted is not None:
+        final_cam = Camera(est.yaw, fitted.pitch, fitted.roll, fitted.f, W, H, k1=fitted.k1)
     else:
         final_cam = Camera.from_hfov(est.yaw, est.pitch, est.roll, est.hfov, W, H)
+
+    level = level_check(final_cam.scaled(w, h), ctx.masks.sky, ctx.masks.water, ctx.masks.overlay)
+    if (warning := level_flag(level)) is not None:
+        est.flags.append(warning)
+    estd = est.to_dict()
 
     stated = metadata_prior.stated_azimuth(cam.get("camDesc") or "")
     result = {
         "camera": {k: cam.get(k) for k in ("camId", "nwisId", "camName", "camDesc", "lat", "lng", "tz", "stateAbrv")}
         | {k: cam[k] for k in ("position_source", "nims_lat", "nims_lng") if k in cam},
-        "run": {"use_metadata_prior": use_prior, "segmentation": seg_src,
+        "run": {"use_metadata_prior": use_prior, "segmentation": ctx.masks.seg_source,
                 "analysis_size": [w, h], "version": __version__,
                 "reliability": ctx.reliability.source},
-        "context": context,
+        "context": work.context,
         "estimate": estd,
         "camera_model": final_cam.to_dict(),
+        "level_check": level,
         "evidence": {name: e.summary(ctx.grid) for name, e in reported.items()},
         "modules_vs_final": est.modules,
         "validation": {
@@ -230,7 +292,7 @@ def analyze_epoch(cam: dict, settings: Settings, frames: pd.DataFrame, rgb: np.n
         },
     }
 
-    save_likelihoods(out_dir / "likelihoods.npz", ctx.grid, [e1, e4, e5, e7])
+    save_likelihoods(out_dir / "likelihoods.npz", ctx.grid, [e1, e4, e5, e7], est.posterior)
     if make_plots:
         result["figures"] = save_figures(ctx, est, final_cam, calib, e4, e7, out_dir)
     if calib.inliers is not None:

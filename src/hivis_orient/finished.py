@@ -1,5 +1,5 @@
 """What the tools that run on finished orientation results share (:mod:`hivis_orient.height`,
-:mod:`hivis_orient.horizon_check`): finding a camera's finished view epochs, loading one as a
+:mod:`hivis_orient.horizon_check`, :mod:`hivis_orient.footprint`): finding a camera's finished view epochs, loading one as a
 :class:`Scene` (camera model, frames and masks, with a person's review applied), running
 cameras in parallel, and the summary file.
 """

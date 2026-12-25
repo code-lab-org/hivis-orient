@@ -10,6 +10,9 @@ import pandas as pd
 from ..evidence.base import Evidence
 
 
+POSTERIOR_KEY = "posterior"      # in likelihoods.npz, next to the modules' curves
+
+
 def _default(o):
     if isinstance(o, (np.integer,)):
         return int(o)
@@ -41,10 +44,14 @@ def write_json(path: Path, data: dict) -> Path:
     return path
 
 
-def save_likelihoods(path: Path, grid: np.ndarray, evidence: list[Evidence]) -> Path:
+def save_likelihoods(path: Path, grid: np.ndarray, evidence: list[Evidence],
+                     posterior: np.ndarray | None = None) -> Path:
     """The raw yaw curves of each module (before the reliability calibration), and each
-    component's, so the fusion can be re-run and its reliabilities refitted offline."""
+    component's, so the fusion can be re-run and its reliabilities refitted offline.
+    ``posterior`` is the fused yaw probability on the grid (hivis_orient.footprint draws from it)."""
     arrays = {"grid": grid}
+    if posterior is not None:
+        arrays[POSTERIOR_KEY] = np.asarray(posterior, np.float32)
     for e in evidence:
         if e.ll_yaw is not None:
             arrays[e.name] = np.asarray(e.ll_yaw, np.float32)
