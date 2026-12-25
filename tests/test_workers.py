@@ -18,6 +18,9 @@ def test_height_tool_options(monkeypatch, tmp_path, argv, scan):
     monkeypatch.setenv("HIVIS_OUTPUT_DIR", str(tmp_path / "outputs"))
     monkeypatch.setattr(parallel.os, "cpu_count", lambda: 16)
     monkeypatch.setattr(height, "run_cameras", lambda analyze, js, *a, **kw: jobs.extend(js))
+    epoch = tmp_path / "outputs" / "CAM" / "epoch0"
+    epoch.mkdir(parents=True)
+    (epoch / "orientation.json").write_text("{}")
     height.main(["CAM", "--out", str(tmp_path / "out"), "--tatc-table", "", "--workers", "4", *argv])
     (job,) = jobs
     assert job[0] == "CAM" and job[1].cpu_workers == 2 and job[-1] is scan

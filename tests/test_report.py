@@ -6,10 +6,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from hivis_orient import pipeline
 from hivis_orient.config import Settings
 from hivis_orient.evidence.base import Context, Evidence
-from hivis_orient.report import basemap
+from hivis_orient.report import basemap, figures
 
 
 class _Tiles:
@@ -47,16 +46,16 @@ def test_one_failing_figure_does_not_stop_the_others(tmp_path, monkeypatch, capl
 
     def broken(*a, **k):
         raise ValueError("boom")
-    monkeypatch.setattr(pipeline.plots, "polar_yaw", broken)
-    monkeypatch.setattr(pipeline.plots, "sun_overlay", ok("sun_track_overlay.png"))
-    monkeypatch.setattr(pipeline.plots, "illumination_curves", ok("illumination_stats.png"))
-    monkeypatch.setattr(pipeline, "imagery_patch", broken)
-    monkeypatch.setattr(pipeline, "_save_masks_png", ok("masks.png"))
+    monkeypatch.setattr(figures.plots, "polar_yaw", broken)
+    monkeypatch.setattr(figures.plots, "sun_overlay", ok("sun_track_overlay.png"))
+    monkeypatch.setattr(figures.plots, "illumination_curves", ok("illumination_stats.png"))
+    monkeypatch.setattr(figures, "imagery_patch", broken)
+    monkeypatch.setattr(figures, "masks_figure", ok("masks.png"))
     import pandas as pd
     ctx = Context({"camId": "X", "lat": 40, "lng": -105}, Settings(tmp_path, tmp_path),
                   pd.DataFrame({"time": [pd.Timestamp("2024-05-01", tz="UTC")]}), np.zeros((1, 4, 4, 3), np.uint8), (4, 4))
     est = types.SimpleNamespace(to_dict=dict, evidence=[], posterior=None, yaw=0.0)
-    files = pipeline._save_figures(ctx, est, None, types.SimpleNamespace(accepted=False, inliers=None),
+    files = figures.save_figures(ctx, est, None, types.SimpleNamespace(accepted=False, inliers=None),
                                    Evidence("E4", True), Evidence("E7", False), tmp_path)
     assert list(files) == ["sun_overlay", "illumination", "masks"]
     assert "figure polar failed: boom" in caplog.text and "figure fov_map failed" in caplog.text

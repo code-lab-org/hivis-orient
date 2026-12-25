@@ -13,16 +13,13 @@ The result bounds the correction c (deg, added to the pitch) that the model need
 ``c_min <= c <= c_max``. A model with c_min > TOL is "too steep", one with c_max < -TOL
 "too shallow".
 
-    python -m hivis_orient.horizon_check [--source outputs_all] [--fallback outputs_final]
-                                         [--out outputs_horizon] [--workers 4] CAM_ID ...
+    hivis-orient --output-dir outputs_all horizon [--out outputs_all_horizon] [--workers 4] CAM_ID ...
 """
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import time
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +27,6 @@ import numpy as np
 from .config import DEM_FAR_SIZE, DEM_NEAR_SIZE, Settings
 from .evidence.pitch_bounds import CENTRAL_FRAC, H_MAX_M, check
 from .finished import finished_epochs, load_scene, run_cameras
-from .parallel import shared_workers
 
 log = logging.getLogger(__name__)
 
@@ -144,21 +140,22 @@ def _line(r: dict) -> str:
             f"[{r.get('pitch_correction_min_deg')}, {r.get('pitch_correction_max_deg')}]")
 
 
-def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("cam_ids", nargs="*")
-    ap.add_argument("--source", default="outputs_all")
-    ap.add_argument("--fallback", default="outputs_final")
-    ap.add_argument("--out", default="outputs_horizon")
-    ap.add_argument("--workers", type=int, default=4)
-    a = ap.parse_args(argv)
-    cams = list(a.cam_ids) or sorted(d.name for d in Path(a.fallback).iterdir() if d.is_dir())
-    settings = replace(Settings(), progress=False, cpu_workers=shared_workers(a.workers)).ensure()
-    out = Path(a.out)
+def run(cams: list[str], settings: Settings, source: Path, fallback: Path | None, out: Path,
+        workers: int = 4) -> None:
+    """The horizon check of ``cams`` from their finished results, written to ``out``."""
+    if not cams:
+        return
     out.mkdir(parents=True, exist_ok=True)
-    jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out) for c in cams]
-    run_cameras(analyze, jobs, a.workers, out / "horizon_summary.csv", _line,
-                failed=lambda e: {"verdict": f"error: {e}"})
+    run_cameras(analyze, [(c, settings, source, fallback, out) for c in cams], workers,
+                out / "horizon_summary.csv", _line, failed=lambda e: {"verdict": f"error: {e}"})
+
+
+def main(argv=None) -> None:
+    """``python -m hivis_orient.horizon_check``: the same as ``hivis-orient horizon``."""
+    import sys
+
+    from .cli import main as cli
+    cli(["horizon", *(sys.argv[1:] if argv is None else argv)])
 
 
 if __name__ == "__main__":

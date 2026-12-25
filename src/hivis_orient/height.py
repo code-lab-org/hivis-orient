@@ -2,9 +2,8 @@
 analysed for orientation, given against the ground of the TAT-C HIVIS catalog at the gauge
 position (``ground + height`` = camera elevation, both in the 3DEP vertical datum).
 
-    python -m hivis_orient.height [--source outputs_all] [--fallback outputs_final]
-                                  [--out outputs_height] [--workers 4] [--no-gauge]
-                                  [--no-yaw-check] CAM_ID ...
+    hivis-orient --output-dir outputs_all height [--out outputs_all_height] [--workers 4]
+                                                 [--no-gauge] [--yaw-check] CAM_ID ...
 
 For each analysed epoch it reads the orientation result and the frame manifest, downloads a
 few clear midday frames from S3 (into ``data/cache/height_frames``, separate from the
@@ -20,11 +19,9 @@ per epoch and ``height_summary.csv``.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import time
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +31,6 @@ from .config import DEM_NEAR_SIZE, Settings
 from .datum import (AS_PUBLISHED, EGM2008, KEPT_AS_GIVEN, datum_zero_above_egm2008, local_datum,
                     table_vertical_datum)
 from .finished import finished_epochs, load_scene, run_cameras
-from .parallel import shared_workers
 
 log = logging.getLogger(__name__)
 
@@ -319,38 +315,28 @@ def _line(r: dict) -> str:
             f"{r.get('note')} ({r.get('seconds')} s)")
 
 
-def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("cam_ids", nargs="*")
-    ap.add_argument("--cams", help="file with one camId per line")
-    ap.add_argument("--source", default="outputs_all")
-    ap.add_argument("--fallback", default="outputs_final")
-    ap.add_argument("--out", default="outputs_height")
-    ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--tatc-table", default=str(TATC_TABLE),
-                    help="TAT-C HIVIS table whose ground elevations the heights are given against")
-    ap.add_argument("--yaw-check", action=argparse.BooleanOptionalAction, default=False,
-                    help="also scan the shoreline match over all yaws (a diagnostic; slower, same heights)")
-    ap.add_argument("--no-gauge", action="store_true",
-                    help="bound the water level by the lidar water surface only, not the NWIS gauge")
-    a = ap.parse_args(argv)
-    cams = list(a.cam_ids)
-    if a.cams:
-        cams += [c.strip() for c in Path(a.cams).read_text().splitlines() if c.strip()]
+def run(cams: list[str], settings: Settings, source: Path, fallback: Path | None, out: Path, workers: int = 4,
+        tatc_table: Path | None = TATC_TABLE, use_gauge: bool = True, yaw_check: bool = False) -> None:
+    """Heights of ``cams`` from their finished results, written to ``out``."""
     if not cams:
-        cams = sorted(d.name for d in Path(a.fallback).iterdir() if d.is_dir())
-    settings = replace(Settings(), progress=False, cpu_workers=shared_workers(a.workers)).ensure()
-    out = Path(a.out)
+        return
     out.mkdir(parents=True, exist_ok=True)
-    catalog = catalog_ground(Path(a.tatc_table) if a.tatc_table else None)
-    table_datum = table_vertical_datum(Path(a.tatc_table).parents[1] / "hivis.yml") if a.tatc_table else AS_PUBLISHED
+    catalog = catalog_ground(tatc_table)
+    table_datum = table_vertical_datum(tatc_table.parents[1] / "hivis.yml") if tatc_table else AS_PUBLISHED
     print(f"TAT-C table ground datum: {table_datum}")
     if not catalog:
-        print(f"TAT-C table not found ({a.tatc_table}); heights use the 1 m DEM at the NIMS positions")
-    jobs = [(c, settings, Path(a.source), Path(a.fallback) if a.fallback else None, out, catalog, table_datum,
-             not a.no_gauge, a.yaw_check) for c in cams]
-    run_cameras(analyze, jobs, a.workers, out / "height_summary.csv", _line,
+        print(f"TAT-C table not found ({tatc_table}); heights use the 1 m DEM at the NIMS positions")
+    jobs = [(c, settings, source, fallback, out, catalog, table_datum, use_gauge, yaw_check) for c in cams]
+    run_cameras(analyze, jobs, workers, out / "height_summary.csv", _line,
                 failed=lambda e: {"available": False, "note": f"error: {e}"})
+
+
+def main(argv=None) -> None:
+    """``python -m hivis_orient.height``: the same as ``hivis-orient height``."""
+    import sys
+
+    from .cli import main as cli
+    cli(["height", *(sys.argv[1:] if argv is None else argv)])
 
 
 if __name__ == "__main__":

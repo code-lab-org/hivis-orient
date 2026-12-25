@@ -204,3 +204,10 @@ def test_measured_roll_bounds_the_fit():
     # (glints near the image centre let pitch and yaw absorb most of it)
     assert lo - 1e-6 <= res.camera.roll <= hi + 1e-6
     assert not res.accepted or abs((res.camera.yaw - 170 + 180) % 360 - 180) < 5.0
+
+
+def test_scalar_rotation_matches_the_array_version():
+    from hivis_orient.geometry.camera import rotation, rotations
+    a = np.random.default_rng(0).uniform([-400, -90, -180], [400, 90, 180], (200, 3))
+    a = np.vstack([a, [[0, 0, 0], [90, 0, 0], [180, -90, 45], [-90, 90, 180]]])
+    np.testing.assert_allclose([rotation(*x) for x in a], rotations(*a.T), rtol=0, atol=1e-14)

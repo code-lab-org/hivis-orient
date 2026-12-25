@@ -252,7 +252,62 @@ def cmd_review(args, s: Settings):
           manifests=s.data_dir / "manifests", settings=s)
 
 
-def main(argv=None):
+def _finished_args(args, s: Settings, suffix: str) -> tuple:
+    """(cameras, settings, source, fallback, output directory) of a tool that runs on finished results."""
+    from dataclasses import replace
+
+    from .finished import camera_ids
+    from .parallel import shared_workers
+    source = Path(args.source).resolve() if args.source else s.output_dir
+    fallback = Path(args.fallback).resolve() if args.fallback else None
+    out = Path(args.out).resolve() if args.out else source.with_name(source.name + suffix)
+    cams = camera_ids(_read_cams(args), source, fallback)
+    return cams, replace(s, progress=False, cpu_workers=shared_workers(args.workers)), source, fallback, out
+
+
+def cmd_height(args, s: Settings):
+    """Camera heights from finished results (see hivis_orient.height)."""
+    from .height import TATC_TABLE, run
+    table = TATC_TABLE if args.tatc_table is None else args.tatc_table
+    run(*_finished_args(args, s, "_height"), workers=args.workers, tatc_table=Path(table) if table else None,
+        use_gauge=not args.no_gauge, yaw_check=args.yaw_check)
+
+
+def cmd_horizon(args, s: Settings):
+    """Pitch bounds from sky and water for finished results (see hivis_orient.horizon_check)."""
+    from .horizon_check import run
+    run(*_finished_args(args, s, "_horizon"), workers=args.workers)
+
+
+# ------------------------------------------------------------------ the parser
+def _options(add) -> argparse.ArgumentParser:
+    """A set of options shared by several commands (used as their parent parser)."""
+    p = argparse.ArgumentParser(add_help=False)
+    add(p.add_argument)
+    return p
+
+
+def _camera_options(add):
+    add("cam_ids", nargs="*", metavar="CAM_ID")
+    add("--cams", help="file with one camId per line")
+
+
+def _analysis_options(add):
+    add("--no-metadata-prior", action="store_true", help="exclude the camDesc/NHD prior (for validation)")
+    add("--no-plots", action="store_true")
+    add("--no-dem", action="store_true", help="skip E7 terrain-skyline matching (no 3DEP requests)")
+    add("--no-resample", action="store_true", help="no targeted re-sampling for sun/glint fits without a sun track")
+    add("--reviewed-positions", action="store_true", help="use reviewed camera positions (and co-located cameras')")
+
+
+def _finished_options(add):
+    add("--source", help="directory with the finished results (default: --output-dir)")
+    add("--fallback", help="second directory, for cameras without a finished result in the first")
+    add("--out", help="directory to write (default: the source directory's name with _height or _horizon added)")
+    add("--workers", type=int, default=4, help="camera processes in parallel")
+
+
+def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hivis-orient", description=__doc__)
     p.add_argument("--data-dir")
     p.add_argument("--output-dir")
@@ -260,71 +315,73 @@ def main(argv=None):
     p.add_argument("--reliability", help="reliability table (default: the packaged fusion/reliability.json)")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("catalog", help="download the camera list")
-    sp = sub.add_parser("pilot", help="select a stratified pilot set")
-    sp.add_argument("--n", type=int, default=25)
-    sp.add_argument("--seed", type=int, default=0)
-    sp.add_argument("--out", default="pilot_cameras.txt")
-    for name in ("fetch", "analyze", "run"):
-        sp = sub.add_parser(name, help={"fetch": "sample & download frames",
-                                        "analyze": "estimate orientation",
-                                        "run": "alias of analyze (batch over --cams)"}[name])
-        sp.add_argument("cam_ids", nargs="*")
-        sp.add_argument("--cams", help="file with one camId per line")
-        sp.add_argument("--refresh", action="store_true", help="re-sample days (ignore cached manifest)")
-        if name != "fetch":
-            sp.add_argument("--no-metadata-prior", action="store_true",
-                            help="exclude the camDesc/NHD prior (for validation)")
-            sp.add_argument("--no-plots", action="store_true")
-            sp.add_argument("--no-dem", action="store_true",
-                            help="skip E7 terrain-skyline matching (no 3DEP requests)")
-            sp.add_argument("--no-resample", action="store_true",
-                            help="no targeted re-sampling for sun/glint fits without a sun track")
-            sp.add_argument("--reviewed-positions", action="store_true",
-                            help="use reviewed camera positions (and co-located cameras')")
-    sp = sub.add_parser("batch", help="resumable multi-process run (default: every eligible camera)")
-    sp.add_argument("cam_ids", nargs="*")
-    sp.add_argument("--cams", help="file with one camId per line (default: eligible catalog cameras)")
-    sp.add_argument("--workers", type=int, default=4, help="camera processes in parallel")
-    sp.add_argument("--limit", type=int, help="random subset of this many cameras (see --seed)")
-    sp.add_argument("--seed", type=int, default=0)
-    sp.add_argument("--states", help="comma-separated state codes, e.g. AK,HI")
-    sp.add_argument("--active-days", type=int, default=30, help="newest image at most this old")
-    sp.add_argument("--min-history-days", type=int, default=0, help="camera created at least this long ago")
-    sp.add_argument("--refresh-catalog", action="store_true", help="download the camera list again")
-    sp.add_argument("--list", help="write the selected camIds to this file")
-    sp.add_argument("--force", action="store_true", help="rerun cameras that already finished")
-    sp.add_argument("--retry-failed", action="store_true", help="rerun cameras that failed")
-    sp.add_argument("--keep-images", action="store_true", help="keep downloaded frames after each camera")
-    sp.add_argument("--min-free-gb", type=float, default=20.0, help="stop starting cameras below this free disk")
-    sp.add_argument("--dry-run", action="store_true", help="show the selection and estimates only")
-    sp.add_argument("--no-metadata-prior", action="store_true")
-    sp.add_argument("--no-plots", action="store_true")
-    sp.add_argument("--no-dem", action="store_true", help="skip E7 terrain-skyline matching")
-    sp.add_argument("--no-resample", action="store_true", help="no targeted re-sampling for sun tracks")
-    sp.add_argument("--reviewed-positions", action="store_true",
-                    help="use reviewed camera positions (and co-located cameras')")
-    sub.add_parser("summarize", help="collect outputs into summary.csv")
-    sp = sub.add_parser("fit-reliability", help="fit the fusion's reliability table from saved results")
-    sp.add_argument("--source", action="append", help="output directory with saved curves (repeatable; "
-                                                      "default --output-dir)")
-    sp.add_argument("--geometry-source", action="append",
-                    help="more output directories for the GeoCalib correction only (curves not needed)")
-    sp.add_argument("--with-reviews", action="store_true", help="also fit on reviewed azimuths")
-    sp.add_argument("--out", help="table to write (default: the packaged fusion/reliability.json)")
-    sp = sub.add_parser("evaluate", help="score the fusion with calibrations hidden (cross-validated)")
-    sp.add_argument("--source", action="append", help="output directory with saved curves (repeatable)")
-    sp.add_argument("--reliability-table", help="score this table as is (default: refit per fold)")
-    sp.add_argument("--folds", type=int, default=5)
-    sp.add_argument("--no-metadata-prior", action="store_true")
-    sub.add_parser("validate", help="compare estimates with directions stated in camDesc")
-    sp = sub.add_parser("review", help="open a local page to review the results and record reviews")
-    sp.add_argument("--port", type=int, default=8765, help="0 picks a free port")
-    sp.add_argument("--reviews", help="review CSV (default reviews/orientation_reviews.csv)")
-    sp.add_argument("--no-browser", action="store_true", help="do not open a browser")
-    args = p.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cameras, analysis, finished = map(_options, (_camera_options, _analysis_options, _finished_options))
+
+    def command(name, func, help, parents=(), **kw):
+        sp = sub.add_parser(name, help=help, parents=list(parents), **kw)
+        sp.set_defaults(func=func)
+        return sp.add_argument
+
+    command("catalog", cmd_catalog, "download the camera list")
+    add = command("pilot", cmd_pilot, "select a stratified pilot set")
+    add("--n", type=int, default=25)
+    add("--seed", type=int, default=0)
+    add("--out", default="pilot_cameras.txt")
+
+    for name, func, text, parents in (("fetch", cmd_fetch, "sample & download frames", [cameras]),
+                                      ("analyze", cmd_analyze, "estimate orientation", [cameras, analysis]),
+                                      ("run", cmd_analyze, "same as analyze", [cameras, analysis])):
+        add = command(name, func, text, parents)
+        add("--refresh", action="store_true", help="re-sample days (ignore cached manifest)")
+
+    add = command("batch", cmd_batch, "resumable multi-process run (default: every eligible camera)",
+                  [cameras, analysis])
+    add("--workers", type=int, default=4, help="camera processes in parallel")
+    add("--limit", type=int, help="random subset of this many cameras (see --seed)")
+    add("--seed", type=int, default=0)
+    add("--states", help="comma-separated state codes, e.g. AK,HI")
+    add("--active-days", type=int, default=30, help="newest image at most this old")
+    add("--min-history-days", type=int, default=0, help="camera created at least this long ago")
+    add("--refresh-catalog", action="store_true", help="download the camera list again")
+    add("--list", help="write the selected camIds to this file")
+    add("--force", action="store_true", help="rerun cameras that already finished")
+    add("--retry-failed", action="store_true", help="rerun cameras that failed")
+    add("--keep-images", action="store_true", help="keep downloaded frames after each camera")
+    add("--min-free-gb", type=float, default=20.0, help="stop starting cameras below this free disk")
+    add("--dry-run", action="store_true", help="show the selection and estimates only")
+
+    add = command("height", cmd_height, "camera heights, for cameras with a finished orientation",
+                  [cameras, finished])
+    add("--tatc-table", help="TAT-C HIVIS table whose ground elevations the heights are given against "
+                             "(default: the sibling tatc repository's; '' for none)")
+    add("--yaw-check", action=argparse.BooleanOptionalAction, default=False,
+        help="also scan the shoreline match over all yaws (a diagnostic; slower, same heights)")
+    add("--no-gauge", action="store_true",
+        help="bound the water level by the lidar water surface only, not the NWIS gauge")
+    command("horizon", cmd_horizon, "check the pitch of finished orientations against sky and water",
+            [cameras, finished])
+
+    command("summarize", cmd_summarize, "collect outputs into summary.csv")
+    add = command("fit-reliability", cmd_fit_reliability, "fit the fusion's reliability table from saved results")
+    add("--source", action="append", help="output directory with saved curves (repeatable; default --output-dir)")
+    add("--geometry-source", action="append",
+        help="more output directories for the GeoCalib correction only (curves not needed)")
+    add("--with-reviews", action="store_true", help="also fit on reviewed azimuths")
+    add("--out", help="table to write (default: the packaged fusion/reliability.json)")
+    add = command("evaluate", cmd_evaluate, "score the fusion with calibrations hidden (cross-validated)")
+    add("--source", action="append", help="output directory with saved curves (repeatable)")
+    add("--reliability-table", help="score this table as is (default: refit per fold)")
+    add("--folds", type=int, default=5)
+    add("--no-metadata-prior", action="store_true")
+    command("validate", cmd_validate, "compare estimates with directions stated in camDesc")
+    add = command("review", cmd_review, "open a local page to review the results and record reviews")
+    add("--port", type=int, default=8765, help="0 picks a free port")
+    add("--reviews", help="review CSV (default reviews/orientation_reviews.csv)")
+    add("--no-browser", action="store_true", help="do not open a browser")
+    return p
+
+
+def _settings(args) -> Settings:
     s = Settings()
     if args.data_dir:
         s.data_dir = Path(args.data_dir).resolve()
@@ -332,19 +389,22 @@ def main(argv=None):
         s.output_dir = Path(args.output_dir).resolve()
     if args.lookback_days:
         s.lookback_days = args.lookback_days
+    if args.reliability:
+        s.reliability_path = Path(args.reliability).resolve()
     if getattr(args, "no_dem", False):
         s.use_dem = False
     if getattr(args, "no_resample", False):
         s.resample_track = False
     if getattr(args, "reviewed_positions", False):
         s.reviewed_positions = True
-    if args.reliability:
-        s.reliability_path = Path(args.reliability).resolve()
-    s.ensure()
-    {"catalog": cmd_catalog, "pilot": cmd_pilot, "fetch": cmd_fetch, "analyze": cmd_analyze,
-     "run": cmd_analyze, "batch": cmd_batch, "summarize": cmd_summarize,
-     "validate": cmd_validate, "review": cmd_review, "fit-reliability": cmd_fit_reliability,
-     "evaluate": cmd_evaluate}[args.cmd](args, s)
+    return s.ensure()
+
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    args.func(args, _settings(args))
 
 
 if __name__ == "__main__":

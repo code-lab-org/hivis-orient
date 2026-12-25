@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from ..config import Settings
+from ..parallel import pmap
 
 
 def image_path(settings: Settings, variant: str, cam_id: str, filename: str) -> Path:
@@ -27,6 +28,17 @@ def read_rgb(path: Path | str, width: int | None = None) -> np.ndarray | None:
         h = int(round(img.shape[0] * width / img.shape[1]))
         img = cv2.resize(img, (width, h), interpolation=cv2.INTER_AREA)
     return img
+
+
+def read_frames(paths: list[str], width: int, workers: int | None = None) -> list[np.ndarray | None]:
+    """The images at ``width`` pixels, read in parallel; None for those that cannot be read."""
+    return pmap(lambda p: read_rgb(p, width), paths, workers)
+
+
+def native_size(path: Path | str) -> tuple[int, int] | None:
+    """(width, height) of an image file, None if it cannot be read."""
+    img = read_rgb(path)
+    return None if img is None else (img.shape[1], img.shape[0])
 
 
 def to_gray(rgb: np.ndarray) -> np.ndarray:

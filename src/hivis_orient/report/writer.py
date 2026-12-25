@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..evidence.base import Evidence
+
 
 def _default(o):
     if isinstance(o, (np.integer,)):
@@ -36,6 +38,19 @@ def write_json(path: Path, data: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(_clean(data), f, indent=2, default=_default)
+    return path
+
+
+def save_likelihoods(path: Path, grid: np.ndarray, evidence: list[Evidence]) -> Path:
+    """The raw yaw curves of each module (before the reliability calibration), and each
+    component's, so the fusion can be re-run and its reliabilities refitted offline."""
+    arrays = {"grid": grid}
+    for e in evidence:
+        if e.ll_yaw is not None:
+            arrays[e.name] = np.asarray(e.ll_yaw, np.float32)
+        for c, ll in e.components.items():
+            arrays[f"{e.name}.{c}"] = np.asarray(ll, np.float32)
+    np.savez_compressed(path, **arrays)
     return path
 
 

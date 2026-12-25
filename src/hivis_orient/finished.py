@@ -92,7 +92,7 @@ def _reviewed_position(review: dict | None) -> tuple[float, float] | None:
     return review["lat"], review["lng"]
 
 
-def finished_epochs(cam_id: str, source: Path, fallback: Path | None) -> list[FinishedEpoch]:
+def _epoch_dirs(cam_id: str, source: Path, fallback: Path | None) -> list[Path]:
     """The camera's epochs under ``source``, or under ``fallback`` where ``source`` has none or
     its last batch run did not succeed."""
     for root in (source, fallback):
@@ -103,9 +103,29 @@ def finished_epochs(cam_id: str, source: Path, fallback: Path | None) -> list[Fi
             continue
         dirs = sorted(d for d in (root / cam_id).glob("epoch*") if (d / "orientation.json").exists())
         if dirs:
-            return [FinishedEpoch(cam_id, d, json.loads((d / "orientation.json").read_text(encoding="utf-8")))
-                    for d in dirs]
+            return dirs
     return []
+
+
+def finished_epochs(cam_id: str, source: Path, fallback: Path | None) -> list[FinishedEpoch]:
+    """The camera's finished epochs (see :func:`_epoch_dirs` for where they come from)."""
+    return [FinishedEpoch(cam_id, d, json.loads((d / "orientation.json").read_text(encoding="utf-8")))
+            for d in _epoch_dirs(cam_id, source, fallback)]
+
+
+def camera_ids(wanted: list[str], source: Path, fallback: Path | None) -> list[str]:
+    """The cameras to run: those of ``wanted`` with finished results (the others are named), or
+    every camera that has some."""
+    ids = wanted or sorted({d.name for root in (source, fallback) if root and root.is_dir()
+                            for d in root.iterdir() if d.is_dir()})
+    found = [c for c in ids if _epoch_dirs(c, source, fallback)]
+    where = f"{source}" + (f" or {fallback}" if fallback else "")
+    for c in wanted:
+        if c not in found:
+            print(f"{c}: no finished results in {where}")
+    if not wanted and not found:
+        print(f"no finished results in {where}")
+    return found
 
 
 def _frames(settings: Settings, cam_id: str, days: list[str]) -> pd.DataFrame:
