@@ -128,13 +128,14 @@ def camera_ids(wanted: list[str], source: Path, fallback: Path | None) -> list[s
     return found
 
 
-def _frames(settings: Settings, cam_id: str, days: list[str]) -> pd.DataFrame:
+def _frames(settings: Settings, cam_id: str, days: list[str], take: slice = slice(None)) -> pd.DataFrame:
     """A few bright clear frames of the epoch's days, downloaded to ``height_frames``."""
     man = pd.read_parquet(settings.data_dir / "manifests" / f"{cam_id}.parquet")
     man = man[man["date_local"].astype(str).isin(days) & (man["day_type"] == "clear")]
-    if man.empty:
-        return man
-    sel = pd.concat(bright_groups(man, N_GROUPS, PER_GROUP))
+    groups = bright_groups(man, N_GROUPS, PER_GROUP, take)
+    if not groups:
+        return man.iloc[:0]
+    sel = pd.concat(groups)
     dest = settings.cache_dir / "height_frames" / cam_id
     sel["path"] = [str(dest / f) for f in sel["filename"]]
     errs = download_many(Http(default_interval=settings.min_interval_s3),
@@ -145,9 +146,11 @@ def _frames(settings: Settings, cam_id: str, days: list[str]) -> pd.DataFrame:
     return sel[[Path(p).exists() for p in sel["path"]]]
 
 
-def load_scene(ep: FinishedEpoch, settings: Settings) -> Scene:
+def load_scene(ep: FinishedEpoch, settings: Settings, take: slice = slice(None)) -> Scene:
     """The epoch's camera model, a few of its frames and their masks. A person's review replaces
-    the pipeline's azimuth and position. Raises RuntimeError where the epoch cannot be used."""
+    the pipeline's azimuth and position. ``take`` limits the frames to some of the days (see
+    :func:`~hivis_orient.preprocess.medians.bright_groups`). Raises RuntimeError where the epoch
+    cannot be used."""
     cm = ep.camera_model
     if not cm:
         raise RuntimeError("no camera model")
@@ -158,7 +161,7 @@ def load_scene(ep: FinishedEpoch, settings: Settings) -> Scene:
         cam, yaw_sd = replace(cam, yaw=reviews.azimuth(review)), review["azimuth_tol_deg"] / 2
     lat, lon = _reviewed_position(review) or (float(ep.camera["lat"]), float(ep.camera["lng"]))
 
-    frames = _frames(settings, ep.cam_id, ep.result["epoch"]["days"])
+    frames = _frames(settings, ep.cam_id, ep.result["epoch"]["days"], take)
     if len(frames) < MIN_FRAMES:
         raise RuntimeError(f"only {len(frames)} clear frames available")
     size = (cam.height, cam.width)
