@@ -6,11 +6,14 @@ a reviewed camera position. The reviews are used
 
 * to validate the orientation pipeline (``hivis_orient validate``: proxy ``reviewed``), never
   as a prior there, so that they stay independent of it; and
-* by the height fit, in place of the pipeline's azimuth and position.
+* by the height fit, the horizon check and the footprint maps, in place of the pipeline's azimuth
+  and position.
 
 Columns: camId, epoch (blank for every epoch, else an index or ``epochN``), azimuth_deg,
-azimuth_tol_deg, lat, lng (blank to keep the NIMS position), source, date, note, flag (``ok``:
-the pipeline is right; ``wrong``; ``unsure``; blank). A row may carry only a flag and a note,
+azimuth_tol_deg, lat, lng (blank to keep the NIMS position), position_tol_m (how far off the position
+can be, whether it is the reviewed or the NIMS one; blank for DEFAULT_POSITION_TOL_M around a reviewed
+position and each tool's own assumption around a NIMS one), source, date, note, flag (``ok``: the
+pipeline is right; ``wrong``; ``unsure``; blank). A row may carry only a flag and a note,
 with no azimuth: then the pipeline's azimuth is kept. ``hivis_orient review`` edits the file.
 """
 from __future__ import annotations
@@ -29,7 +32,9 @@ log = logging.getLogger(__name__)
 
 REVIEWS = Path(__file__).resolve().parents[2] / "reviews" / "orientation_reviews.csv"
 DEFAULT_TOL_DEG = 22.5
-FIELDS = ["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng", "source", "date", "note", "flag"]
+DEFAULT_POSITION_TOL_M = 10.0    # a position placed on imagery
+FIELDS = ["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng", "position_tol_m", "source", "date", "note",
+          "flag"]
 FLAGS = ("ok", "wrong", "unsure")
 _write_lock = threading.Lock()
 
@@ -74,7 +79,7 @@ def lookup(cam_id: str, epoch=None, path: str | None = None) -> dict | None:
         v = r.get(k)
         return None if v is None or pd.isna(v) else float(v)
     return {"azimuth_deg": num("azimuth_deg"), "azimuth_tol_deg": num("azimuth_tol_deg") or DEFAULT_TOL_DEG,
-            "lat": num("lat"), "lng": num("lng"),
+            "lat": num("lat"), "lng": num("lng"), "position_tol_m": num("position_tol_m"),
             **{k: (None if pd.isna(r.get(k)) else str(r.get(k))) for k in ("source", "date", "note", "flag")}}
 
 
@@ -112,6 +117,8 @@ def upsert(review: dict, path: str | Path | None = None, delete: bool = False) -
     for k in ("azimuth_deg", "azimuth_tol_deg", "lat", "lng"):
         if review.get(k):
             float(review[k])                       # raises ValueError on a bad number
+    if review.get("position_tol_m") and not 0 < float(review["position_tol_m"]) < float("inf"):
+        raise ValueError("position_tol_m must be more than 0")
     if review.get("azimuth_deg"):
         review["azimuth_deg"] = f"{float(review['azimuth_deg']) % 360:g}"
     review.setdefault("date", date.today().isoformat())
@@ -181,6 +188,17 @@ def reviewed_position(cam_id: str, lat: float, lng: float, cameras: list[dict] |
             if pos is not None:
                 return pos[0], pos[1], f"reviewed position of co-located camera {oid}"
     return None
+
+
+def position_tol(review: dict | None) -> float | None:
+    """How far off the camera's position can be (m), None if the review does not say: its
+    ``position_tol_m``, which also holds for a NIMS position that the reviewer kept, else the
+    default for a reviewed position."""
+    if not review:
+        return None
+    if (review.get("position_tol_m") or 0) > 0:
+        return review["position_tol_m"]
+    return None if review.get("lat") is None or review.get("lng") is None else DEFAULT_POSITION_TOL_M
 
 
 def azimuth(review: dict | None) -> float | None:

@@ -176,6 +176,9 @@
         <div><label for="lat">Reviewed lat</label><input type="number" id="lat" step="0.00001"></div>
         <div><label for="lng">Reviewed lng</label><input type="number" id="lng" step="0.00001"></div>
       </div>
+      <div class="field"><label for="postol">Position tolerance ± (m)</label>
+        <input type="number" id="postol" step="1" min="1" max="500"
+               title="How far off the position can be. Without a reviewed lat and lng, it applies to the published position."></div>
       <div class="field">
         <label for="scope">Applies to</label>
         <select id="scope">
@@ -437,6 +440,7 @@ function loadForm(it) {
   const r = reviewOf(it);
   $("az").value = r?.azimuth_deg ?? ""; $("tol").value = r?.azimuth_tol_deg ?? "";
   $("lat").value = r?.lat ?? ""; $("lng").value = r?.lng ?? "";
+  $("postol").value = r?.position_tol_m ?? "";
   $("note").value = r?.note ?? ""; $("source").value = r?.source || DEFAULT_SOURCE;
   $("scope").value = r ? (epochIndex(r.epoch) === null ? "all" : "epoch") : (it.nEpochs > 1 ? "epoch" : "all");
   flag = r?.flag || "";
@@ -461,8 +465,8 @@ async function save(next) {
   const it = view[cur]; if (!it) return;
   const body = {camId: it.camId, epoch: $("scope").value === "all" ? "" : `epoch${it.epoch}`,
     flag, azimuth_deg: $("az").value, azimuth_tol_deg: $("tol").value, lat: $("lat").value, lng: $("lng").value,
-    source: $("source").value, note: $("note").value.replace(/\s*\n\s*/g, " ").trim()};
-  if (!body.flag && !body.azimuth_deg && !body.note && !body.lat) { setDirty(true, "Nothing to save: set a flag, an azimuth or a comment", "err"); return; }
+    position_tol_m: $("postol").value, source: $("source").value, note: $("note").value.replace(/\s*\n\s*/g, " ").trim()};
+  if (!body.flag && !body.azimuth_deg && !body.note && !body.lat && !body.position_tol_m) { setDirty(true, "Nothing to save: set a flag, an azimuth, a position or a comment", "err"); return; }
   if ((body.lat === "") !== (body.lng === "")) { setDirty(true, "Give both lat and lng, or neither", "err"); return; }
   // switching scope: drop the review stored under the other scope, so it cannot shadow this one
   const old = reviewOf(it);
@@ -508,6 +512,7 @@ legend.onAdd = () => {
   d.innerHTML = '<div><i style="background:#2a6fdb"></i>Pipeline FOV</div>' +
     '<div><i style="background:#fff;outline:1px solid #888"></i>Pipeline 95% interval</div>' +
     '<div><i style="background:#ff7a1a"></i>Reviewed view ± tolerance</div>' +
+    '<div><i style="background:none;outline:2px dotted #ff7a1a"></i>Position ± tolerance</div>' +
     '<div><i style="background:#9b59b6"></i>Stated in description</div>' +
     '<div><i style="background:#16a3a3"></i>Description: up/downstream</div>' +
     '<div><i style="background:#3fe0ff;outline:1px solid #0b2530"></i>Upstream (NHD flowline)</div>' +
@@ -541,6 +546,7 @@ function viewRadius() {
   const w = map.distance([c.lat, b.getWest()], [c.lat, b.getEast()]);
   return 0.4 * Math.min(h, w);
 }
+const POS_TOL = 10;      // m, for a moved camera without a tolerance (reviews.DEFAULT_POSITION_TOL_M)
 function drawMap(recenter) {
   const it = view[cur]; overlay.clearLayers();
   if (!it || it.lat == null) return;
@@ -587,6 +593,9 @@ function drawMap(recenter) {
     L.polyline([cam, rc], {color: "#ff7a1a", weight: 1, dashArray: "3 4", interactive: false}).addTo(overlay);
     L.circleMarker(rc, {radius: 6, color: "#ff7a1a", weight: 2, fillColor: "#fff", fillOpacity: 1, interactive: false}).addTo(overlay);
   }
+  const ptol = parseFloat($("postol").value) || (rc !== cam ? POS_TOL : 0);
+  if (ptol > 0)
+    L.circle(rc, {radius: ptol, color: "#ff7a1a", weight: 2, dashArray: "2 5", fillOpacity: 0.08, interactive: false}).addTo(overlay);
   // a moved camera without a reviewed azimuth keeps the pipeline's azimuth (as the height fit does)
   const revAz = parseFloat($("az").value);
   const az = Number.isFinite(revAz) ? revAz : (rc !== cam && it.azimuth != null ? it.azimuth : NaN);
@@ -603,6 +612,7 @@ map.on("click", e => {
   const it = view[cur]; if (!it || it.lat == null) return;
   if (e.originalEvent.shiftKey) {
     $("lat").value = e.latlng.lat.toFixed(6); $("lng").value = e.latlng.lng.toFixed(6);
+    if ($("postol").value === "") $("postol").value = POS_TOL;
   } else {
     const lat = parseFloat($("lat").value), lng = parseFloat($("lng").value);
     const c = Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : [it.lat, it.lng];
@@ -645,7 +655,7 @@ $("lightbox").onclick = closeLightbox;
 
 // ---------- wiring ----------
 document.querySelectorAll(".flagbtns button").forEach(b => b.onclick = () => setFlag(b.dataset.flag));
-for (const id of ["az", "tol", "lat", "lng"]) $(id).addEventListener("input", () => { markDirty(); drawMap(); });
+for (const id of ["az", "tol", "lat", "lng", "postol"]) $(id).addEventListener("input", () => { markDirty(); drawMap(); });
 for (const id of ["note", "source", "scope"]) $(id).addEventListener("input", markDirty);
 $("save").onclick = () => save(false);
 $("saveNext").onclick = () => save(true);

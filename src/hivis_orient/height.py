@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import reviews
 from .config import DEM_NEAR_SIZE, Settings
 from .datum import (AS_PUBLISHED, EGM2008, KEPT_AS_GIVEN, datum_zero_above_egm2008, local_datum,
                     table_vertical_datum)
@@ -220,7 +221,7 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
                 fit.flags.append(f"review ({review.get('source')}): "
                                  + (f"azimuth {cam.yaw:g} +- {review['azimuth_tol_deg']:g} deg"
                                     if sc.azimuth_reviewed else "pipeline azimuth kept")
-                                 + (", position reviewed" if sc.position_reviewed else ""))
+                                 + (f", position reviewed (+- {reviews.position_tol(review):g} m)" if sc.position_reviewed else ""))
             if gauge.get("flag") and fit.available:
                 fit.flags.append(gauge["flag"])
             res = fit.to_dict() | {"gauge": {k: v for k, v in gauge.items() if k != "level_tol"},

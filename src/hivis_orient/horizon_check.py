@@ -6,7 +6,7 @@ horizon is rendered from 3DEP for a camera ``H_MAX_M`` above the ground (the low
 plausibly be) and terrain beyond ``dem_min_dist_m``; ignoring near terrain only lowers it, so the
 bound stays valid. NIMS positions can be tens of metres off, which matters in valleys (cameras
 follow the waterways), so the horizon is the lowest seen from positions within
-``POSITION_RADIUS_M`` of the NIMS point, or near the reviewed position
+``POSITION_RADIUS_M`` of the NIMS point, or within the position tolerance of the review
 (reviews/orientation_reviews.csv) where there is one.
 
 The result bounds the correction c (deg, added to the pitch) that the model needs:
@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import reviews
 from .config import DEM_FAR_SIZE, DEM_NEAR_SIZE, Settings
 from .evidence.pitch_bounds import CENTRAL_FRAC, H_MAX_M, check
 from .finished import finished_epochs, load_scene, run_cameras
@@ -32,12 +33,21 @@ log = logging.getLogger(__name__)
 
 POSITION_RADIUS_M = 40.0  # NIMS position uncertainty (coordinates rounded, gauge vs camera)
 POSITION_STEP_M = 20.0
-REVIEWED_RADIUS_M = 10.0  # a reviewed position (placed on imagery) is good to about this
+MAX_POSITION_STEPS = 6     # steps from the centre to the edge: a wide tolerance gets a coarser grid
+
+
+def _offsets(radius_m: float) -> np.ndarray:
+    """Position offsets (m) to try along each axis: symmetric, with the centre and both edges."""
+    if radius_m < POSITION_STEP_M:
+        return np.zeros(1)
+    n = min(int(np.ceil(radius_m / POSITION_STEP_M)), MAX_POSITION_STEPS)
+    return np.linspace(-radius_m, radius_m, 2 * n + 1)
 
 
 def _horizon(lat: float, lon: float, settings: Settings, radius_m: float = POSITION_RADIUS_M):
     """The lowest terrain horizon (per azimuth) seen from H_MAX_M above the ground at
-    positions on a POSITION_STEP_M grid within ``radius_m`` of (lat, lon)."""
+    positions on a grid (POSITION_STEP_M or finer, coarser for a wide radius) within ``radius_m``
+    of (lat, lon)."""
     from .api.dem import fetch_dem, grid_bearing_of_north, to_utm
     from .api.http import Http
     from .geometry.horizon import Horizon, horizon_profile
@@ -47,7 +57,7 @@ def _horizon(lat: float, lon: float, settings: Settings, radius_m: float = POSIT
     far = fetch_dem(lat, lon, s.dem_radius_m, DEM_FAR_SIZE, s.dem_dir, http)
     x0, y0 = to_utm(lat, lon, near.epsg)
     gb = grid_bearing_of_north(lat, lon, near.epsg)
-    g = np.arange(-radius_m, radius_m + 1e-6, POSITION_STEP_M) if radius_m >= POSITION_STEP_M else np.zeros(1)
+    g = _offsets(radius_m)
     best = None
     for dx in g:
         for dy in g:
@@ -77,7 +87,7 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
                "k1": None if not cm else round(cm["k1"], 3), "hfov_deg": est.get("hfov_deg")}
         try:
             sc = load_scene(ep, settings)
-            radius = REVIEWED_RADIUS_M if sc.position_reviewed else POSITION_RADIUS_M
+            radius = reviews.position_tol(sc.review) or POSITION_RADIUS_M
             hz = _horizon(sc.lat, sc.lon, settings, radius)
             res = check(sc.cam, sc.sky, sc.water, sc.overlay, hz)
             res |= {"reviewed_azimuth": sc.azimuth_reviewed,

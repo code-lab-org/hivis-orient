@@ -225,9 +225,10 @@ To record a review:
 
 - Choose a flag: OK, wrong or unsure.
 - Click the map to set a reviewed azimuth (drawn in orange), and Shift+click to move the camera.
+- Set how far off the position can be, in metres (the dotted circle). It starts at 10 m when you move the camera. Without a reviewed position it applies to the published one.
 - Add a comment, then save.
 
-Reviews are written to `reviews/orientation_reviews.csv`. A flag-only row (no azimuth) keeps the pipeline's azimuth. Keyboard: `J`/`K` next and previous, `1`/`2`/`3` flags, `M` map or figure, `Ctrl+Enter` save and next. `#camId/epoch` in the URL opens that epoch. Options are `--port`, `--reviews FILE` and `--no-browser`.
+Reviews are written to `reviews/orientation_reviews.csv`. A flag-only row (no azimuth) keeps the pipeline's azimuth. The position tolerance (`position_tol_m`) is used by `footprint` and `horizon`; the height fit always searches the same area around the position. Keyboard: `J`/`K` next and previous, `1`/`2`/`3` flags, `M` map or figure, `Ctrl+Enter` save and next. `#camId/epoch` in the URL opens that epoch. Options are `--port`, `--reviews FILE` and `--no-browser`.
 
 ## Camera height, horizon check and footprints
 
@@ -258,7 +259,7 @@ Writes `height.json` and `height_fit.png` per epoch, and `height_summary.csv`. R
 
 Bounds the pitch error of a camera model from the image itself, using the central columns of the image, where the lens model matters least:
 
-- **Skyline**: the lower edge of the sky cannot be below the bare-earth terrain horizon, since trees and buildings only raise it. The horizon is rendered from 3DEP for a camera 30 m above the ground and terrain beyond 200 m, both of which can only lower it. Because NIMS positions can be tens of metres off and cameras often sit in valleys along the river, the horizon is the lowest seen from positions within 40 m (10 m of a reviewed position). A median skyline below it means the pitch is **too steep** by at least the difference.
+- **Skyline**: the lower edge of the sky cannot be below the bare-earth terrain horizon, since trees and buildings only raise it. The horizon is rendered from 3DEP for a camera 30 m above the ground and terrain beyond 200 m, both of which can only lower it. Because NIMS positions can be tens of metres off and cameras often sit in valleys along the river, the horizon is the lowest seen from positions within 40 m (for a reviewed position, within its tolerance: 10 m unless the review says otherwise). A median skyline below it means the pitch is **too steep** by at least the difference.
 - **Water**: water cannot appear above the horizon. A median water top above 0° means the pitch is **too shallow** by at least that much.
 
 Together these bound the correction `c_min ≤ c ≤ c_max` (degrees, added to the pitch). The verdict is consistent, too steep, too shallow, inconsistent (the bounds conflict by more than 2°), or no skyline or water. Writes `horizon.json` and `horizon_check.png` per epoch, and `horizon_summary.csv`.
@@ -267,7 +268,7 @@ Together these bound the correction `c_min ≤ c ≤ c_max` (degrees, added to t
 
 For simulations that sample the cameras (such as TAT-C observing system simulation experiments), what matters is the ground a camera sees and how far to trust it, not its angles. `footprint` draws 500 camera models from the azimuth posterior, the pitch, roll and field of view with their errors, the height above a level plane, and the position. The share of draws that see a 5 m cell is the probability that the camera sees it. A camera that could face either way gets a two-sided map rather than a wedge that is wrong half the time.
 
-- **Assumptions:** a flat, level plane with nothing in the way: banks, trees and bridges are not modelled. Ground beyond 100 m does not count (`--max-range`), which is the radius TAT-C uses for HIVIS now. The height is a **fitted** one from the `_height` directory if there is one, otherwise 5 m (68%: 3–8 m). Published positions are taken to be good to 15 m per axis, reviewed ones to 5 m; these are assumptions, not measurements.
+- **Assumptions:** a flat, level plane with nothing in the way: banks, trees and bridges are not modelled. Ground beyond 100 m does not count (`--max-range`), which is the radius TAT-C uses for HIVIS now. The height is a **fitted** one from the `_height` directory if there is one, otherwise 5 m (68%: 3–8 m). Published positions are taken to be good to 15 m per axis (one standard deviation). For reviewed ones it is half the review's position tolerance, so 5 m for the default of 10 m. These are judgements, not measurements.
 - **Per epoch:** `footprint.geojson` (the camera, the best-estimate polygon, the areas seen with probability ≥ 0.25, 0.5 and 0.75, and an equal-area disk), `footprint_cells.csv` (latitude, longitude and probability of each cell) and `footprint.png`.
 - **For all epochs:** `footprints.geojson` (all best-estimate polygons) and `footprint_summary.csv`. `overlap_30m` and the like are the expected share of the footprint that a simulation with cells of that size puts in the right cells, and `min_cell_m` is the smallest size where it reaches 0.8. `disk_latitude`, `disk_longitude` and `disk_radius_m` are for tools that take only a point and a radius.
 - **Checks:** `status` is "check" where the level check (above) fails, where the photo is at least 30% water but the lidar map shows less than 0.3 times as much where the camera should be looking (the position or direction is wrong), or where the camera model sees no ground in range. After a failed water check `min_cell_m` is empty, since the camera may be anywhere nearby. "not fully checked" means that there was too little sky or water in view, or that the frames were not available. `--no-checks` skips the frames.
