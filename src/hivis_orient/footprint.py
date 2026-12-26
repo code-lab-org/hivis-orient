@@ -61,7 +61,6 @@ USABLE_OVERLAP = 0.8
 HEIGHT_M = 5.0                  # height above the plane where no fitted height is available ...
 HEIGHT_LOG_SD = 0.5             # ... and its spread (68%: 3 to 8 m)
 POSITION_SD_M = 15.0            # published position, per axis (coordinates are often the gauge's)
-REVIEWED_POSITION_SD_M = 5.0    # a position placed on imagery
 
 WATER_RANGE_M = 150.0           # water check: image pixels that meet the plane within this distance
 WATER_HEIGHTS_M = (5.0, 10.0)   # tried in turn: the height is not known
@@ -203,7 +202,7 @@ def view_of(ep: FinishedEpoch, heights: Path | None = None, level: dict | None =
     review = reviews.lookup(ep.cam_id, ep.name)
     if reviews.azimuth(review) is not None:
         cam = replace(cam, yaw=reviews.azimuth(review))
-    placed = _reviewed_position(review)
+    placed, tol = _reviewed_position(review), reviews.position_tol(review)
     lat, lon = placed or (float(ep.camera["lat"]), float(ep.camera["lng"]))
     grid, p = yaw_posterior(ep)
     # a horizon seen to be wrong by some angle: the fit's own sd is no guide to the error
@@ -216,7 +215,7 @@ def view_of(ep: FinishedEpoch, heights: Path | None = None, level: dict | None =
         log_sd = float(np.log(h["H_hi"] / h["H_lo"]) / 2)
     sd = lambda k, default: float(est.get(k) if est.get(k) is not None else default)   # noqa: E731
     return (View(cam, grid, p, max(sd("elevation_sd_deg", 8.0), off), max(sd("roll_sd_deg", 3.0), off),
-                 sd("hfov_sd_deg", 10.0), height, log_sd, REVIEWED_POSITION_SD_M if placed else POSITION_SD_M,
+                 sd("hfov_sd_deg", 10.0), height, log_sd, POSITION_SD_M if tol is None else tol / 2,
                  placed is not None),
             lat, lon, src)
 

@@ -43,7 +43,20 @@ def test_upsert_keeps_other_rows_and_columns(tmp_path):
 def test_upsert_rejects_bad_values(tmp_path):
     import pytest
     p = tmp_path / "r.csv"
-    for bad in ({"camId": ""}, {"camId": "A", "flag": "maybe"}, {"camId": "A", "azimuth_deg": "east"}):
+    for bad in ({"camId": ""}, {"camId": "A", "flag": "maybe"}, {"camId": "A", "azimuth_deg": "east"},
+                {"camId": "A", "position_tol_m": "-5"}, {"camId": "A", "position_tol_m": "nan"}):
         with pytest.raises(ValueError):
             reviews.upsert(bad, p)
     assert not p.exists()
+
+
+def test_position_tolerance(tmp_path):
+    p = tmp_path / "r.csv"
+    p.write_text("camId,epoch,azimuth_deg,azimuth_tol_deg,lat,lng,source,date,note,flag\n"        # before the column
+                 "A,,,,42.1,-112.4,check,2026-12-23,,ok\nB,,,,,,check,2026-12-23,,ok\n")
+    tol = lambda cam: reviews.position_tol(reviews.lookup(cam, 0, str(p)))           # noqa: E731
+    reviews.load.cache_clear()
+    assert (tol("A"), tol("B"), tol("C")) == (reviews.DEFAULT_POSITION_TOL_M, None, None)
+    reviews.upsert({"camId": "A", "epoch": "", "lat": "42.1", "lng": "-112.4", "position_tol_m": "25"}, p)
+    reviews.upsert({"camId": "C", "epoch": "", "position_tol_m": "60", "flag": "ok"}, p)     # the NIMS position
+    assert (tol("A"), tol("B"), tol("C")) == (25, None, 60)

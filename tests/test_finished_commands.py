@@ -1,4 +1,5 @@
 """The commands that run on finished results: which cameras, and which directories (no network)."""
+import numpy as np
 import pytest
 
 from hivis_orient import cli, finished, footprint, height, horizon_check
@@ -59,3 +60,12 @@ def test_camera_ids(tmp_path, capsys):
     assert "two: no finished results" in capsys.readouterr().out
     assert finished.camera_ids([], tmp_path / "missing", None) == []
     assert "no finished results in" in capsys.readouterr().out
+
+
+def test_horizon_positions_cover_any_tolerance():
+    from hivis_orient.horizon_check import _offsets
+    assert _offsets(40.0).tolist() == np.arange(-40.0, 40.1, horizon_check.POSITION_STEP_M).tolist()
+    assert _offsets(10.0).tolist() == [0]                       # closer than the grid step: the centre only
+    for r in (25.0, 300.0):
+        g = _offsets(r)
+        assert g[0] == -r and g[-1] == r and 0 in g and len(g) <= 13

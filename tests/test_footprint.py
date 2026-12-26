@@ -130,12 +130,16 @@ def test_the_map_says_whose_position_it_uses(tmp_path, monkeypatch):
     labels = []
     monkeypatch.setattr("matplotlib.axes.Axes.scatter", lambda *a, label=None, **k: labels.append(label))
     review = {"azimuth_deg": None, "azimuth_tol_deg": 22.5, "lat": 40.001, "lng": -90.0, "flag": "wrong"}
-    for r, sd in ((None, fp.POSITION_SD_M), (review, fp.REVIEWED_POSITION_SD_M)):
+    for r, sd in ((None, fp.POSITION_SD_M), (review, 5.0),
+                  (review | {"position_tol_m": 40.0}, 20.0)):
         monkeypatch.setattr(fp.reviews, "lookup", lambda cam, epoch, r=r: r)
         view, lat, lon, _ = fp.view_of(ep)
         assert (lat, view.position_sd) == (r["lat"] if r else 40.0, sd)
         fp._figure(fp.footprint(view, 100.0, 5.0), lat, lon, view.placed, "", tmp_path / "f.png", s)
-    assert labels == ["published position", "reviewed position"]
+    assert labels == ["published position", "reviewed position", "reviewed position"]
+    monkeypatch.setattr(fp.reviews, "lookup", lambda cam, epoch: review | {"lat": None, "lng": None, "position_tol_m": 60.0})
+    view, lat, *_ = fp.view_of(ep)                              # the published position, as good as the reviewer says
+    assert (lat, view.position_sd, view.placed) == (40.0, 30.0, False)
 
 
 def test_analyze_writes_the_map(tmp_path, monkeypatch):
