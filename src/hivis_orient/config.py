@@ -20,6 +20,9 @@ OPEN_METEO_ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
 THREEDEP_EXPORT = (
     "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
 )
+AERIAL_SERVICES = tuple(     # aerial photos at full resolution, the quicker service first
+    f"https://imagery.nationalmap.gov/arcgis/rest/services/{s}/ImageServer/exportImage"
+    for s in ("USGSNAIPImagery", "USGSNAIPPlus"))
 USGS_IMAGERY_TILES = (
     "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
 )

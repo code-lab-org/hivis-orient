@@ -12,8 +12,10 @@ a reviewed camera position. The reviews are used
 Columns: camId, epoch (blank for every epoch, else an index or ``epochN``), azimuth_deg,
 azimuth_tol_deg, lat, lng (blank to keep the NIMS position), position_tol_m (how far off the position
 can be, whether it is the reviewed or the NIMS one; blank for DEFAULT_POSITION_TOL_M around a reviewed
-position and each tool's own assumption around a NIMS one), source, date, note, flag (``ok``: the
-pipeline is right; ``wrong``; ``unsure``; blank). A row may carry only a flag and a note,
+position and each tool's own assumption around a NIMS one), height_m and height_tol_m (above the
+water; used by the footprint maps in place of a fitted or assumed height), mount (MOUNTS; for the
+record), source, date, note, flag (``ok``: the pipeline is right; ``wrong``; ``unsure``; blank) and
+wrong_parts (what is wrong, of WRONG_PARTS, separated by ``;``). A row may carry only a flag and a note,
 with no azimuth: then the pipeline's azimuth is kept. ``hivis_orient review`` edits the file.
 """
 from __future__ import annotations
@@ -33,9 +35,12 @@ log = logging.getLogger(__name__)
 REVIEWS = Path(__file__).resolve().parents[2] / "reviews" / "orientation_reviews.csv"
 DEFAULT_TOL_DEG = 22.5
 DEFAULT_POSITION_TOL_M = 10.0    # a position placed on imagery
-FIELDS = ["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng", "position_tol_m", "source", "date", "note",
-          "flag"]
+DEFAULT_HEIGHT_TOL = 0.3         # of the height
+FIELDS = ["camId", "epoch", "azimuth_deg", "azimuth_tol_deg", "lat", "lng", "position_tol_m", "height_m",
+          "height_tol_m", "mount", "source", "date", "note", "flag", "wrong_parts"]
 FLAGS = ("ok", "wrong", "unsure")
+WRONG_PARTS = ("position", "azimuth", "tilt")
+MOUNTS = ("bridge", "pole", "building", "bank", "other")
 _write_lock = threading.Lock()
 
 
@@ -80,7 +85,8 @@ def lookup(cam_id: str, epoch=None, path: str | None = None) -> dict | None:
         return None if v is None or pd.isna(v) else float(v)
     return {"azimuth_deg": num("azimuth_deg"), "azimuth_tol_deg": num("azimuth_tol_deg") or DEFAULT_TOL_DEG,
             "lat": num("lat"), "lng": num("lng"), "position_tol_m": num("position_tol_m"),
-            **{k: (None if pd.isna(r.get(k)) else str(r.get(k))) for k in ("source", "date", "note", "flag")}}
+            "height_m": num("height_m"), "height_tol_m": num("height_tol_m"),
+            **{k: (None if pd.isna(r.get(k)) else str(r.get(k))) for k in ("source", "date", "note", "flag", "mount", "wrong_parts")}}
 
 
 def read_rows(path: str | Path | None = None) -> list[dict]:
@@ -117,8 +123,13 @@ def upsert(review: dict, path: str | Path | None = None, delete: bool = False) -
     for k in ("azimuth_deg", "azimuth_tol_deg", "lat", "lng"):
         if review.get(k):
             float(review[k])                       # raises ValueError on a bad number
-    if review.get("position_tol_m") and not 0 < float(review["position_tol_m"]) < float("inf"):
-        raise ValueError("position_tol_m must be more than 0")
+    for k in ("position_tol_m", "height_m", "height_tol_m"):
+        if review.get(k) and not 0 < float(review[k]) < float("inf"):
+            raise ValueError(f"{k} must be more than 0")
+    if review.get("mount") and review["mount"] not in MOUNTS:
+        raise ValueError(f"mount must be one of {MOUNTS}")
+    if set(filter(None, review.get("wrong_parts", "").split(";"))) - set(WRONG_PARTS):
+        raise ValueError(f"wrong_parts must be of {WRONG_PARTS}")
     if review.get("azimuth_deg"):
         review["azimuth_deg"] = f"{float(review['azimuth_deg']) % 360:g}"
     review.setdefault("date", date.today().isoformat())
@@ -199,6 +210,24 @@ def position_tol(review: dict | None) -> float | None:
     if (review.get("position_tol_m") or 0) > 0:
         return review["position_tol_m"]
     return None if review.get("lat") is None or review.get("lng") is None else DEFAULT_POSITION_TOL_M
+
+
+def height(review: dict | None) -> tuple[float, float] | None:
+    """(height above the water, tolerance) in metres, if the review gives a height."""
+    if not review or not (review.get("height_m") or 0) > 0:
+        return None
+    h = review["height_m"]
+    return h, review["height_tol_m"] if (review.get("height_tol_m") or 0) > 0 else DEFAULT_HEIGHT_TOL * h
+
+
+def uncorrected(review: dict | None) -> list[str]:
+    """What the reviewer says is wrong without giving a better value (a tilt cannot be given)."""
+    if not review or (review.get("flag") or "").strip().lower() != "wrong":
+        return []
+    given = {"position": review.get("lat") is not None and review.get("lng") is not None,
+             "azimuth": review.get("azimuth_deg") is not None, "tilt": False}
+    parts = (review.get("wrong_parts") or "").split(";")
+    return [p for p in WRONG_PARTS if p in parts and not given[p]]
 
 
 def azimuth(review: dict | None) -> float | None:
