@@ -60,6 +60,8 @@ SCALES_M = (10, 30, 100, 250, 500, 1000)       # cell sizes the overlap is given
 USABLE_OVERLAP = 0.8
 HEIGHT_M = 5.0                  # height above the plane where no fitted height is available ...
 HEIGHT_LOG_SD = 0.5             # ... and its spread (68%: 3 to 8 m)
+WRONG_POSITION_SD_M = 50.0      # a published position that a reviewer says is wrong, with no better one
+WRONG_TILT_SD_DEG = 8.0         # the same for pitch and roll
 POSITION_SD_M = 15.0            # published position, per axis (coordinates are often the gauge's)
 
 WATER_RANGE_M = 150.0           # water check: image pixels that meet the plane within this distance
@@ -167,6 +169,9 @@ def yaw_posterior(ep: FinishedEpoch) -> tuple[np.ndarray, np.ndarray]:
     posterior; results written before it was saved are fused again from their curves."""
     review = reviews.lookup(ep.cam_id, ep.name)
     az = reviews.azimuth(review)
+    if "azimuth" in reviews.uncorrected(review):
+        grid = yaw_grid()
+        return grid, np.full(len(grid), 1.0 / len(grid))          # known to be wrong: any direction
     if az is not None:
         grid = yaw_grid()
         return grid, posterior(vonmises_ll(grid, az, max(review["azimuth_tol_deg"] / 2, 1.0)))
@@ -202,20 +207,26 @@ def view_of(ep: FinishedEpoch, heights: Path | None = None, level: dict | None =
     review = reviews.lookup(ep.cam_id, ep.name)
     if reviews.azimuth(review) is not None:
         cam = replace(cam, yaw=reviews.azimuth(review))
-    placed, tol = _reviewed_position(review), reviews.position_tol(review)
+    placed, tol, faults = _reviewed_position(review), reviews.position_tol(review), reviews.uncorrected(review)
     lat, lon = placed or (float(ep.camera["lat"]), float(ep.camera["lng"]))
     grid, p = yaw_posterior(ep)
     # a horizon seen to be wrong by some angle: the fit's own sd is no guide to the error
     off = max((c["worst_deg"] for c in (level or {}).values() if isinstance(c, dict)), default=0.0) \
         if level and level["ok"] is False else 0.0
+    if "tilt" in faults:
+        off = max(off, WRONG_TILT_SD_DEG)
+    position_sd = tol / 2 if tol is not None else WRONG_POSITION_SD_M if "position" in faults else POSITION_SD_M
     height, log_sd, src = HEIGHT_M, HEIGHT_LOG_SD, "assumed"
     h = _fitted_height(heights, ep)
     if h is not None:
         height, src = float(h["height_above_water_m"]), "fitted"
         log_sd = float(np.log(h["H_hi"] / h["H_lo"]) / 2)
+    if reviews.height(review) is not None:
+        height, h_tol = reviews.height(review)
+        log_sd, src = max(h_tol / 2 / height, 0.02), "reviewed"
     sd = lambda k, default: float(est.get(k) if est.get(k) is not None else default)   # noqa: E731
     return (View(cam, grid, p, max(sd("elevation_sd_deg", 8.0), off), max(sd("roll_sd_deg", 3.0), off),
-                 sd("hfov_sd_deg", 10.0), height, log_sd, POSITION_SD_M if tol is None else tol / 2,
+                 sd("hfov_sd_deg", 10.0), height, log_sd, position_sd,
                  placed is not None),
             lat, lon, src)
 
@@ -295,6 +306,16 @@ def _polygon(mask: np.ndarray, fp: Footprint, lonlat) -> dict | None:
     return mapping(transform(shape, lambda xy: np.round(np.column_stack(lonlat(xy[:, 0], xy[:, 1])), 7)))
 
 
+def seen_polygon(cam: Camera, height: float, lat: float, lon: float, max_range_m: float = MAX_RANGE_M,
+                 cell_m: float = CELL_M / 2) -> tuple[dict | None, float]:
+    """(GeoJSON geometry, area in m2) of the ground that one camera model sees."""
+    x = np.arange(-max_range_m + cell_m / 2, max_range_m, cell_m)
+    e, n = np.meshgrid(x, x)
+    best = _seen(cam, height, 0.0, 0.0, e.ravel(), n.ravel(), max_range_m).reshape(e.shape)
+    return (_polygon(best, Footprint(cell_m, x, best.astype(float), best, {}, 0.0), _to_lonlat(lat, lon)),
+            float(best.sum() * cell_m ** 2))
+
+
 def _write(fp: Footprint, lat: float, lon: float, props: dict, odir: Path) -> None:
     lonlat = _to_lonlat(lat, lon)
     feature = lambda kind, geometry, **kw: {"type": "Feature", "geometry": geometry,        # noqa: E731
@@ -360,12 +381,14 @@ def analyze(cam_id: str, settings: Settings, source: Path, fallback: Path | None
         try:
             level, water, flags = _checks(ep, settings) if checks else ({"ok": None}, {"ok": None}, [])
             view, lat, lon, height_source = view_of(ep, heights, level)
+            faults = reviews.uncorrected(reviews.lookup(cam_id, ep.name))
+            flags += [f"the reviewer says the {f} is wrong, without a better value" for f in faults]
             fp = footprint(view, max_range_m, cell_m)
             de, dn, radius = fp.disk()
             dlon, dlat = _to_lonlat(lat, lon)(de, dn)
             if not fp.best.any():
                 flags.append("the best-estimate camera sees no ground within range")
-            row |= {"status": "check" if False in (level["ok"], water["ok"]) or not fp.best.any() else
+            row |= {"status": "check" if False in (level["ok"], water["ok"]) or faults or not fp.best.any() else
                     "ok" if checks and None not in (level["ok"], water["ok"]) else "not fully checked",
                     "latitude": lat, "longitude": lon, "azimuth_deg": round(view.cam.yaw, 1),
                     "hfov_deg": round(view.cam.hfov, 1), "height_m": round(view.height, 2),

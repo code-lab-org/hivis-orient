@@ -60,3 +60,18 @@ def test_position_tolerance(tmp_path):
     reviews.upsert({"camId": "A", "epoch": "", "lat": "42.1", "lng": "-112.4", "position_tol_m": "25"}, p)
     reviews.upsert({"camId": "C", "epoch": "", "position_tol_m": "60", "flag": "ok"}, p)     # the NIMS position
     assert (tol("A"), tol("B"), tol("C")) == (25, None, 60)
+
+
+def test_heights_and_what_is_wrong(tmp_path):
+    import pytest
+    p = tmp_path / "r.csv"
+    get = lambda: reviews.lookup("A", 0, str(p))           # noqa: E731
+    reviews.upsert({"camId": "A", "epoch": "", "flag": "wrong", "wrong_parts": "position;azimuth", "azimuth_deg": "20",
+                    "height_m": "8", "mount": "bridge"}, p)
+    assert reviews.uncorrected(get()) == ["position"] and reviews.height(get()) == (8, pytest.approx(2.4))
+    assert get()["mount"] == "bridge"
+    reviews.upsert({"camId": "A", "epoch": "", "flag": "ok", "wrong_parts": "tilt", "height_m": "8", "height_tol_m": "1"}, p)
+    assert reviews.uncorrected(get()) == [] and reviews.height(get()) == (8, 1)
+    for bad in ({"wrong_parts": "lens"}, {"mount": "drone"}, {"height_m": "0"}):
+        with pytest.raises(ValueError):
+            reviews.upsert({"camId": "A"} | bad, p)

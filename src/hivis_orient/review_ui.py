@@ -3,8 +3,11 @@
 ``hivis_orient --output-dir outputs_all review`` serves, on 127.0.0.1 only, the field-of-view
 map of each epoch (an interactive one on USGS imagery, and the pipeline's ``fov_map.png``) with
 the other diagnostic figures, frames from the camera (loaded by the browser from the public
-NIMS S3 bucket, chosen from the epoch's frame manifest), and a form whose flag, azimuth, position and note are written to
-``reviews/orientation_reviews.csv`` (:mod:`hivis_orient.reviews`). Standard library only.
+NIMS S3 bucket, chosen from the epoch's frame manifest), the warnings of the last ``footprint``
+run, and a form whose values are written to ``reviews/orientation_reviews.csv``
+(:mod:`hivis_orient.reviews`). The server also fetches a sharp aerial photo and lidar relief per
+camera (:mod:`hivis_orient.api.imagery`), draws the ground a camera would see, and solves the
+azimuth and position from points matched between photo and map (:mod:`hivis_orient.landmarks`).
 """
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ from urllib.parse import unquote, urlparse
 import pandas as pd
 
 from . import reviews
+from .api import imagery
 from .config import S3_BASE, USGS_IMAGERY_TILES, Settings
 
 log = logging.getLogger(__name__)
@@ -98,9 +102,82 @@ def flow_lookup(settings: Settings | None):
     return lookup
 
 
+def _table(path: Path) -> dict[tuple[str, str], dict]:
+    """(camId, epoch directory) -> row of a tool's summary; empty if the tool has not been run."""
+    if not path.exists():
+        return {}
+    t = pd.read_csv(path).astype(object)
+    return {(r["camId"], r["epoch"]): r for r in t.where(t.notna(), None).to_dict("records")}
+
+
+def _check(row: dict | None) -> dict | None:
+    """What the page shows of an epoch's row in the footprint summary."""
+    if row is None:
+        return None
+    return {"status": row.get("status"), "flags": [f for f in str(row.get("flags") or "").split(" | ") if f],
+            "cell": _num(row.get("min_cell_m")), "lat": _num(row.get("latitude")), "lng": _num(row.get("longitude")),
+            "azimuth": _num(row.get("azimuth_deg"))}
+
+
+def _camera(it: dict, azimuth: float | None = None):
+    """The epoch's camera model, facing ``azimuth`` if given."""
+    from dataclasses import replace
+    from .geometry.camera import Camera
+    cm = it["_model"]
+    if not cm:
+        raise ValueError("this epoch has no camera model")
+    cam = Camera(**{k: cm[k] for k in ("yaw", "pitch", "roll", "f", "width", "height", "k1")})
+    return cam if azimuth is None else replace(cam, yaw=azimuth)
+
+
+def _position(it: dict, body: dict) -> tuple[float, float, bool]:
+    """(lat, lng, whether it is the form's rather than the published position)."""
+    lat, lng = _num(body.get("lat")), _num(body.get("lng"))
+    if lat is not None and lng is not None:
+        return lat, lng, True
+    if it["lat"] is None or it["lng"] is None:
+        raise ValueError("this camera has no position")
+    return it["lat"], it["lng"], False
+
+
+def preview(it: dict, body: dict) -> dict:
+    """The ground in view for the form's position, azimuth and height (else the pipeline's
+    azimuth, and the fitted or the assumed height)."""
+    from .footprint import HEIGHT_M, seen_polygon
+    lat, lng, _ = _position(it, body)
+    height, source = _num(body.get("height_m")), "reviewed"
+    if not height or height <= 0:
+        height, source = (it["height"], "fitted") if it["height"] else (HEIGHT_M, "assumed")
+    geometry, area = seen_polygon(_camera(it, _num(body.get("azimuth_deg"))), height, lat, lng)
+    return {"geometry": geometry, "area_m2": round(area), "height_m": height, "height_source": source}
+
+
+KNOWN_AZIMUTH_SD_DEG = 3.0    # a pipeline azimuth this good (a sun calibration) helps to find the position
+
+
+def solve_points(it: dict, body: dict) -> dict:
+    """Azimuth and position from the points matched in the page (:mod:`hivis_orient.landmarks`)."""
+    from .footprint import POSITION_SD_M, WRONG_POSITION_SD_M, WRONG_TILT_SD_DEG
+    from .landmarks import solve_matches
+    est, wrong = it["_est"], str(body.get("wrong_parts") or "").split(";")
+    lat, lng, placed = _position(it, body)
+    tol = _num(body.get("position_tol_m")) or (reviews.DEFAULT_POSITION_TOL_M if placed else None)
+    position_sd = tol / 2 if tol else WRONG_POSITION_SD_M if "position" in wrong else POSITION_SD_M
+    sd = lambda k, default: float(est.get(k) if est.get(k) is not None else default)   # noqa: E731
+    known = est.get("azimuth_deg") is not None and sd("azimuth_sd_deg", 99.0) <= KNOWN_AZIMUTH_SD_DEG \
+        and "azimuth" not in wrong
+    tilt = WRONG_TILT_SD_DEG if "tilt" in wrong else 0.3
+    return solve_matches(_camera(it), body.get("matches") or [], lat, lng, position_sd,
+                         (est["azimuth_deg"], max(sd("azimuth_sd_deg", 1.0), 1.0)) if known else None,
+                         pitch_sd=max(sd("elevation_sd_deg", 8.0), tilt), roll_sd=max(sd("roll_sd_deg", 3.0), tilt),
+                         hfov_sd=max(sd("hfov_sd_deg", 10.0), 0.3))
+
+
 def collect(output_dir: Path) -> list[dict]:
     """One entry per analysed camera epoch, with what the page shows about it."""
     items = []
+    maps = _table(output_dir.with_name(output_dir.name + "_footprint") / "footprint_summary.csv")
+    heights = _table(output_dir.with_name(output_dir.name + "_height") / "height_summary.csv")
     for p in sorted(output_dir.glob("*/epoch*/orientation.json")):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -108,6 +185,8 @@ def collect(output_dir: Path) -> list[dict]:
             log.warning("skipping %s: %s", p, e)
             continue
         cam, est, ep = d.get("camera", {}), d.get("estimate") or {}, d.get("epoch", {})
+        cm = d.get("camera_model")
+        h = heights.get((cam.get("camId"), p.parent.name), {})
         e1 = (d.get("evidence") or {}).get("E1_metadata_prior") or {}
         stream = [x.get("azimuth") for x in e1.get("directives") or [] if x.get("kind") in ("downstream", "upstream")]
         items.append({
@@ -126,6 +205,10 @@ def collect(output_dir: Path) -> list[dict]:
             "stated": (d.get("validation") or {}).get("stated_azimuth_deg"),
             "stream": stream[0] if stream else None,
             "figures": [f for f in FIGURES if (p.parent / f).exists()],
+            "aspect": cm["width"] / cm["height"] if cm else None,
+            "check": _check(maps.get((cam.get("camId"), p.parent.name))),
+            "height": _num(h.get("height_above_water_m")) if h.get("note") == "fitted" else None,
+            "_model": cm, "_est": est,
             "tz": cam.get("tz"), "_days": ep.get("days"), "_nwis": cam.get("nwisId"),
         })
     for it in items:                       # epochs per camera, to offer "all epochs" sensibly
@@ -134,11 +217,13 @@ def collect(output_dir: Path) -> list[dict]:
 
 
 def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifests: Path | None = None,
-                 flow=None):
+                 flow=None, settings: Settings | None = None):
     by_key = {(it["dir"], it["epochDir"]): it for it in items}
     by_dir = {it["dir"]: it for it in items}
     flow = flow or (lambda it: None)
-    public = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
+    public = [{k: v for k, v in it.items() if not k.startswith("_")}
+              | ({"aerial": imagery.bounds(it["lat"], it["lng"])} if settings is not None and it["lat"] is not None else {})
+              for it in items]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):  # keep the console quiet
@@ -174,6 +259,13 @@ def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifes
                 except Exception as e:  # noqa: BLE001 - a broken manifest only loses the frames
                     log.warning("frames of %s: %s", it["camId"], e)
                     return self._json({"frames": [], "best": None, "error": str(e)})
+            if path.startswith("/aerial/"):
+                d, _, kind = path[len("/aerial/"):].partition("/")
+                it = by_dir.get(d)
+                if it is not None and settings is not None and it["lat"] is not None and kind in imagery.KINDS:
+                    f = imagery.fetch(kind, it["lat"], it["lng"], settings)
+                    if f is not None:
+                        return self._send(200, f.read_bytes(), "image/jpeg")
             if path == "/api/reviews":
                 return self._json(reviews.read_rows(review_path))
             if path.startswith("/fig/"):
@@ -183,13 +275,20 @@ def make_handler(output_dir: Path, review_path: Path, items: list[dict], manifes
             self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
-            if urlparse(self.path).path != "/api/review":
+            path = urlparse(self.path).path
+            tools = {"/api/preview": preview, "/api/solve": solve_points}
+            if path != "/api/review" and path not in tools:
                 return self._send(404, b"not found", "text/plain")
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                if path in tools:
+                    it = by_key.get((body.get("dir"), body.get("epochDir")))
+                    if it is None:
+                        raise ValueError("no such epoch")
+                    return self._json(tools[path](it, body))
                 delete = bool(body.pop("delete", False))
                 rows = reviews.upsert({k: body.get(k) for k in reviews.FIELDS if k in body}, review_path, delete)
-            except (ValueError, TypeError) as e:
+            except (ValueError, TypeError, KeyError) as e:
                 return self._json({"error": str(e)}, 400)
             self._json(rows)
 
@@ -206,7 +305,7 @@ def serve(output_dir: Path, review_path: Path | None = None, host: str = "127.0.
         print(f"no orientation.json under {output_dir}")
         return
     httpd = ThreadingHTTPServer((host, port), make_handler(output_dir, review_path, items, manifests,
-                                                           flow_lookup(settings)))
+                                                           flow_lookup(settings), settings))
     url = f"http://{host}:{httpd.server_address[1]}/"
     print(f"{len(items)} camera epochs; reviews go to {review_path}\nreview page: {url}  (Ctrl+C to stop)",
           flush=True)

@@ -33,7 +33,7 @@
   #count { color: var(--muted); font-size: 11px; }
   #list { overflow-y: auto; flex: 1; }
   .item { padding: 5px 12px; border-bottom: 1px solid #f0f2f4; cursor: pointer; display: grid;
-          grid-template-columns: 10px 1fr auto; gap: 6px; align-items: center; }
+          grid-template-columns: 10px 1fr auto auto; gap: 6px; align-items: center; }
   .item:hover { background: #f2f6fd; }
   .item.sel { background: #e3edfc; }
   .item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -50,7 +50,8 @@
   .tab { padding: 5px 12px; border: 1px solid var(--line); border-bottom: none; border-radius: 5px 5px 0 0;
          cursor: pointer; background: #eceff3; }
   .tab.on { background: var(--panel); font-weight: 600; }
-  .tabs .hint { margin-left: auto; color: var(--muted); font-size: 11px; padding-bottom: 4px; }
+  .tab { white-space: nowrap; }
+  .tabs .hint { margin-left: auto; color: var(--muted); font-size: 11px; padding: 0 0 4px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #views { flex: 1; display: flex; flex-direction: column; border-top: 1px solid var(--line); min-height: 0; }
   #views > div { flex: 1 1 0; min-height: 0; position: relative; }
   #figure { display: none; background: #22272e; align-items: center; justify-content: center; }
@@ -80,6 +81,25 @@
   dl { display: grid; grid-template-columns: 110px 1fr; gap: 2px 8px; margin: 8px 0 0; }
   dt { color: var(--muted); } dd { margin: 0; font-variant-numeric: tabular-nums; }
   .warn { color: var(--wrong); }
+  #check { margin-top: 8px; padding: 6px 8px; border-radius: 4px; background: #eef0f3; }
+  #check.check { background: #fbe9e9; border-left: 3px solid var(--wrong); }
+  #check ul { margin: 2px 0 0; padding-left: 18px; }
+  .parts { display: flex; gap: 14px; margin-top: 8px; align-items: center; }
+  .parts label, .inline { display: inline-flex; gap: 4px; align-items: center; margin: 0; font-size: 12px; color: var(--text); }
+  .btnrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+  .btnrow button, .pt button { font: inherit; font-size: 12px; padding: 3px 8px; border-radius: 4px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  .btnrow button.on kbd { color: var(--text); }
+  #copyRow { margin: 0 0 8px; }
+  .btnrow button.on { background: #c2257f; border-color: #c2257f; color: #fff; }
+  .btnrow select { width: auto; }
+  .pt { display: grid; grid-template-columns: 22px 1fr auto auto; gap: 6px; align-items: center; margin-top: 4px; font-size: 12px; }
+  .pin { width: 18px; height: 18px; border-radius: 50%; background: #c2257f; border: 1.5px solid #fff; color: #fff;
+         font: 600 10px/15px system-ui, sans-serif; text-align: center; box-shadow: 0 0 2px #000; }
+  .camimg .pin { position: absolute; transform: translate(-50%, -50%); pointer-events: none; }
+  .camimg img.matching { cursor: crosshair; }
+  .solution { margin-top: 6px; padding: 6px 8px; background: #f6f0f4; border-radius: 4px; font-size: 12px; }
+  .cammark { width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 2.5px solid #1d2329; cursor: grab; }
+  .cammark.placed { border-color: var(--review); }
   .thumbs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
   .thumbs figure { margin: 0; cursor: pointer; }
   .thumbs img { width: 100%; height: 70px; object-fit: cover; border: 1px solid var(--line); border-radius: 3px; display: block; }
@@ -94,7 +114,8 @@
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
   label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
   .field { margin-top: 8px; }
-  .actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; position: sticky; bottom: 0; background: var(--panel);
+             padding: 6px 0; }
   .actions button { font: inherit; padding: 6px 12px; border-radius: 5px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
   .actions button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   .actions button.danger { color: var(--wrong); margin-left: auto; }
@@ -125,6 +146,11 @@
         <option value="wrong">Flag: wrong</option>
         <option value="unsure">Flag: unsure</option>
       </select>
+      <select id="sortSel" title="Order of the list">
+        <option value="attention">Needs attention first</option>
+        <option value="name">By name</option>
+      </select>
+      <label class="inline"><input type="checkbox" id="onlyCheck"> Only views that need attention (⚠)</label>
       <div id="count"></div>
     </div>
     <div id="list"></div>
@@ -136,7 +162,7 @@
       <div class="tab" data-view="split">Map + camera</div>
       <div class="tab" data-view="camera">Camera image</div>
       <div class="tab" data-view="figure">fov_map.png</div>
-      <span class="hint">Click map: reviewed azimuth · Shift+click: move camera · <kbd>M</kbd> view · <kbd>[</kbd><kbd>]</kbd> frame</span>
+      <span class="hint">Click: azimuth · Drag camera or Shift+click: move it · <kbd>L</kbd> match · <kbd>M</kbd> view · <kbd>[</kbd><kbd>]</kbd> frame</span>
     </div>
     <div id="views">
       <div id="map"></div>
@@ -156,18 +182,34 @@
       <div id="title">—</div>
       <div id="desc"></div>
       <dl id="facts"></dl>
+      <div id="check"></div>
     </section>
     <section>
       <h2>Other figures</h2>
       <div class="thumbs" id="thumbs"></div>
     </section>
     <section>
+      <h2>Match points</h2>
+      <div class="small">Click the same landmark in the photo and on the map: a bridge pier, a building corner, a bend in the
+        bank. Points spread across the photo work best.</div>
+      <div class="btnrow"><button id="match">Match points <kbd>L</kbd></button><button id="matchClear">Clear all</button>
+        <span class="small" id="matchHint"></span></div>
+      <div id="points"></div>
+      <div id="solutions"></div>
+    </section>
+    <section>
       <h2>Review</h2>
+      <div class="btnrow" id="copyRow"><span class="small">Copy from period</span><select id="copyFrom"></select>
+        <button id="copyPos">Position</button><button id="copyAll">Everything</button></div>
       <div class="flagbtns">
         <button data-flag="ok" title="The pipeline's orientation is right (1)">✓ OK <kbd>1</kbd></button>
         <button data-flag="wrong" title="The pipeline's orientation is wrong (2)">✗ Wrong <kbd>2</kbd></button>
         <button data-flag="unsure" title="Cannot tell / needs another look (3)">? Unsure <kbd>3</kbd></button>
       </div>
+      <div class="parts" id="parts"><span class="small">What is wrong?</span>
+        <label><input type="checkbox" value="position"> Position</label>
+        <label><input type="checkbox" value="azimuth"> Azimuth</label>
+        <label><input type="checkbox" value="tilt"> Tilt</label></div>
       <div class="row2">
         <div><label for="az">Reviewed azimuth (°)</label><input type="number" id="az" step="0.5" min="0" max="360"></div>
         <div><label for="tol">Tolerance ± (°)</label><input type="number" id="tol" step="0.5" min="0" max="180"></div>
@@ -179,6 +221,14 @@
       <div class="field"><label for="postol">Position tolerance ± (m)</label>
         <input type="number" id="postol" step="1" min="1" max="500"
                title="How far off the position can be. Without a reviewed lat and lng, it applies to the published position."></div>
+      <div class="row2">
+        <div><label for="hgt">Height above the water (m)</label><input type="number" id="hgt" step="0.5" min="0.1"></div>
+        <div><label for="hgttol">Tolerance ± (m)</label><input type="number" id="hgttol" step="0.5" min="0.1"
+             title="Blank: 30% of the height"></div>
+      </div>
+      <div class="field"><label for="mount">Mounted on</label>
+        <select id="mount"><option value="">Not recorded</option><option value="bridge">Bridge</option><option value="pole">Pole</option>
+          <option value="building">Building</option><option value="bank">Bank or ground</option><option value="other">Other</option></select></div>
       <div class="field">
         <label for="scope">Applies to</label>
         <select id="scope">
@@ -193,6 +243,7 @@
         <button class="primary" id="saveNext" title="Ctrl+Enter">Save &amp; next</button>
         <button id="save" title="Ctrl+S">Save</button>
         <button id="usePipe" title="Copy the pipeline azimuth into the form">Use pipeline az</button>
+        <button id="undo" title="Ctrl+Z" disabled>Undo last save</button>
         <button class="danger" id="del">Delete review</button>
       </div>
       <div id="status"></div>
@@ -213,7 +264,9 @@ const FIG_LABELS = {"fov_map.png": "FOV map", "sun_track_overlay.png": "Sun trac
 let items = [], rows = [], view = [], cur = -1, dirty = false;
 let fr = {list: [], j: -1, fallback: null, token: 0};      // camera frames of the shown epoch
 let flow = {camId: null, info: null};                       // NHD flow at the shown camera
-const st = {q: "", cls: new Set(), status: "all"};
+const st = {q: "", cls: new Set(), status: "all", sort: "attention", onlyCheck: false};
+const needsAttention = it => it.check?.status === "check" || it.check?.status === "error";
+const attention = it => needsAttention(it) ? 0 : it.check?.status === "not fully checked" ? 1 : 2;
 const $ = id => document.getElementById(id);
 const key = it => it.camId + "#" + it.epoch;
 
@@ -250,14 +303,16 @@ function refilter(keepKey, quiet) {
   view = items.filter(it => {
     if (q && !(it.camId.toLowerCase().includes(q) || (it.name || "").toLowerCase().includes(q))) return false;
     if (st.cls.size && !st.cls.has(it.confidence || "–")) return false;
+    if (st.onlyCheck && !needsAttention(it)) return false;
     const s = stateOf(it);
     if (st.status === "unreviewed" && s) return false;
     if (st.status === "reviewed" && !s) return false;
     if (["ok", "wrong", "unsure"].includes(st.status) && s !== st.status) return false;
     return true;
   });
+  if (st.sort === "attention") view.sort((a, b) => attention(a) - attention(b));     // stable: by name within
   const done = items.filter(it => stateOf(it)).length;
-  $("count").textContent = `${view.length} shown · ${done}/${items.length} epochs reviewed`;
+  $("count").textContent = `${view.length} shown · ${done}/${items.length} epochs reviewed · ${items.filter(needsAttention).length} ⚠`;
   renderList();
   const idx = view.findIndex(it => key(it) === k);
   if (idx >= 0) { cur = idx; markSel(); return; }
@@ -274,7 +329,9 @@ function renderList() {
     nm.textContent = it.camId + (it.nEpochs > 1 ? `  · e${it.epoch}` : ""); nm.title = it.camId;
     const c = document.createElement("span"); c.className = "cls " + (it.confidence || "");
     c.textContent = it.confidence || "–";
-    d.append(dot, nm, c);
+    const w = document.createElement("span"); w.textContent = needsAttention(it) ? "⚠" : ""; w.className = "warn";
+    w.title = (it.check?.flags || []).join("; ");
+    d.append(dot, nm, w, c);
     d.onclick = () => select(i);
     frag.appendChild(d);
   });
@@ -339,9 +396,25 @@ function show(it) {
     th.appendChild(fg);
   });
   loadForm(it);
+  solved = null;
+  showCheck(it); showPoints(); showAerial(it); solve();
   loadFrames(it);                                           // resets the frames before the map redraws
   drawMap(true);
   loadFlow(it);
+}
+
+// ---------- the footprint run's checks ----------
+function showCheck(it) {
+  const c = it.check, box = $("check"); box.replaceChildren(); box.className = c?.status === "check" || c?.status === "error" ? "check" : "";
+  const line = (tag, t, parent = box) => { const e = document.createElement(tag); e.textContent = t; parent.append(e); return e; };
+  if (!c) { line("div", "No footprint map yet: run hivis-orient footprint to check the view against the photo."); return; }
+  line("b", c.status === "ok" ? "Checks passed" : c.status === "check" ? "⚠ Needs attention" : c.status === "error" ? "⚠ Map failed" : "Not fully checked");
+  if (c.flags.length) { const ul = line("ul", ""); c.flags.forEach(f => line("li", f, ul)); }
+  line("div", c.cell == null ? "No usable cell size" : `Usable from ${c.cell} m cells`);
+  const r = reviewOf(it), lat = r?.lat ? +r.lat : it.lat, lng = r?.lng ? +r.lng : it.lng;
+  const az = r?.azimuth_deg && r.flag !== "unsure" ? +r.azimuth_deg : it.azimuth;
+  if (c.lat != null && (map.distance([c.lat, c.lng], [lat, lng]) > 1 || (az != null && c.azimuth != null && Math.abs(((az - c.azimuth) % 360 + 540) % 360 - 180) > 0.2)))
+    line("div", "The review has changed since this check. Run footprint again to update it.").className = "warn";
 }
 
 // ---------- NHD flow (NLDI flowlines, cached by the pipeline) ----------
@@ -417,10 +490,111 @@ function showFrame(j) {
   drawMap();
 }
 
+// ---------- points matched between photo and map ----------
+const pts = {};                         // key(it) -> [{u, v, lat, lng}], a new point has only one half
+let matching = false, solved = null, solveToken = 0;
+const fromPoints = {};                  // key(it) -> the form's position before a solved one replaced it
+const points = () => { const it = view[cur]; return it ? (pts[key(it)] ??= []) : []; };
+const whole = p => p.u != null && p.lat != null;
+function setMatching(on) {
+  matching = on; $("match").classList.toggle("on", on); $("camImg").classList.toggle("matching", on);
+  if (on && curView !== "split") setView("split");
+  matchHint();
+}
+function matchHint() {
+  const p = points().at(-1);
+  $("matchHint").textContent = !matching ? "" : !fr.list.length ? "No frames to click for this camera"
+    : !p || whole(p) ? "Click a landmark in the photo or on the map" : p.lat == null ? "Now click it on the map" : "Now click it in the photo";
+}
+function addHalf(half) {
+  const list = points(), last = list.at(-1);
+  if (last && !whole(last)) Object.assign(last, half); else list.push({u: null, v: null, lat: null, lng: null, ...half});
+  pointsChanged();
+}
+function pointsChanged() { solved = null; showPoints(); drawMap(); solve(); }
+function showPins() {
+  const img = $("camImg"), box = img.parentElement;
+  box.querySelectorAll(".pin").forEach(e => e.remove());
+  if (!fr.list.length || !img.clientWidth) return;
+  points().forEach((p, i) => {
+    if (p.u == null) return;
+    const e = document.createElement("div"); e.className = "pin"; e.textContent = i + 1;
+    e.style.left = img.offsetLeft + p.u * img.clientWidth + "px"; e.style.top = img.offsetTop + p.v * img.clientHeight + "px";
+    box.append(e);
+  });
+}
+function showPoints() {
+  const list = points(), best = solved?.position || solved?.azimuth, done = list.filter(whole);
+  $("points").replaceChildren(...list.map((p, i) => {
+    const d = document.createElement("div"); d.className = "pt";
+    const n = document.createElement("span"); n.className = "pin"; n.textContent = i + 1;
+    const t = document.createElement("span"); t.textContent = whole(p) ? "matched" : p.lat == null ? "photo only" : "map only";
+    const m = document.createElement("span"), off = best && whole(p) ? best.misfit_deg[done.indexOf(p)] : null;
+    m.textContent = off == null ? "" : `off by ${Math.abs(off).toFixed(1)}°`; if (Math.abs(off) > 3) m.className = "warn";
+    const x = document.createElement("button"); x.textContent = "Remove"; x.onclick = () => { list.splice(i, 1); pointsChanged(); };
+    d.append(n, t, m, x); return d;
+  }));
+  const box = $("solutions"); box.replaceChildren();
+  const card = (text, warn, use) => {
+    const d = document.createElement("div"); d.className = "solution"; d.append(text);
+    if (warn) { const w = document.createElement("div"); w.className = "warn"; w.textContent = warn; d.append(w); }
+    if (use) { const r = document.createElement("div"); r.className = "btnrow"; const b = document.createElement("button"); b.textContent = use[0]; b.onclick = use[1]; r.append(b); d.append(r); }
+    box.append(d);
+  };
+  const warning = s => s.ambiguous ? "Another solution fits about as well: add a point" : s.rms_deg > 3 ? "The points disagree: check them" : "";
+  if (solved?.error) card(solved.error);
+  const a = solved?.azimuth, q = solved?.position;
+  if (a) card(`Azimuth ${a.azimuth_deg}° ± ${a.azimuth_tol_deg}°, with the camera where it is now`, warning(a), ["Use azimuth", () => useSolution(a, false)]);
+  if (q) card(`Position ± ${q.position_tol_m} m and azimuth ${q.azimuth_deg}° ± ${q.azimuth_tol_deg}°` + (q.used_known_azimuth ? " (helped by the sun-calibrated azimuth)" : ""),
+              warning(q), ["Use position and azimuth", () => useSolution(q, true)]);
+  else if (a) card(`${solved.needed - done.length} more point${solved.needed - done.length > 1 ? "s" : ""} to solve for the position too`);
+  matchHint(); showPins();
+}
+async function solve() {
+  const it = view[cur], done = points().filter(whole), token = ++solveToken;
+  if (!it || !done.length) return;
+  let out;
+  const body = {dir: it.dir, epochDir: it.epochDir, matches: done, ...formValues()}, fp = fromPoints[key(it)];
+  if (fp && body.lat === fp.lat && body.lng === fp.lng) Object.assign(body, fp.before);     // not evidence of its own
+  try { out = await post(body, "/api/solve"); }
+  catch (e) { out = {error: "Cannot solve: " + e.message}; }
+  if (token !== solveToken || view[cur] !== it) return;
+  solved = out; showPoints(); drawMap();
+}
+function useSolution(s, withPosition) {
+  $("az").value = s.azimuth_deg; $("tol").value = s.azimuth_tol_deg;
+  if (withPosition) {
+    const f = formValues(), k = key(view[cur]), old = fromPoints[k], again = old && f.lat === old.lat && f.lng === old.lng;
+    $("lat").value = s.lat.toFixed(6); $("lng").value = s.lng.toFixed(6); $("postol").value = s.position_tol_m;
+    fromPoints[k] = {lat: $("lat").value, lng: $("lng").value,
+                     before: again ? old.before : {lat: f.lat, lng: f.lng, position_tol_m: f.position_tol_m}};
+  }
+  $("source").value = `${s.n} matched points (review page)`;
+  tickParts(); markDirty(); drawMap(); solve();
+}
+
 // ---------- form ----------
 let flag = "";
+const partBoxes = () => [...$("parts").querySelectorAll("input")];
+const parts = () => flag === "wrong" ? partBoxes().filter(b => b.checked).map(b => b.value).join(";") : "";
+function setParts(v) {
+  const on = (v || "").split(";");
+  partBoxes().forEach(b => b.checked = on.includes(b.value)); $("parts").style.display = flag === "wrong" ? "" : "none";
+}
+function tickParts() {                   // what the form already corrects is what was wrong
+  const it = view[cur]; if (flag !== "wrong" || !it) return;
+  const az = parseFloat($("az").value), off = Math.abs(((az - it.azimuth) % 360 + 540) % 360 - 180);
+  for (const b of partBoxes())
+    if ((b.value === "position" && $("lat").value !== "") || (b.value === "azimuth" && it.azimuth != null && off > 5)) b.checked = true;
+}
+function formValues() {
+  return {azimuth_deg: $("az").value, azimuth_tol_deg: $("tol").value, lat: $("lat").value, lng: $("lng").value,
+    position_tol_m: $("postol").value, height_m: $("hgt").value, height_tol_m: $("hgttol").value, mount: $("mount").value,
+    wrong_parts: parts()};
+}
 function setFlag(f) {
   flag = flag === f ? "" : f;
+  setParts(""); tickParts();
   document.querySelectorAll(".flagbtns button").forEach(b => b.classList.toggle("on", b.dataset.flag === flag));
   const it = view[cur];
   if (flag === "ok" && it && $("az").value === "" && it.azimuth != null) usePipeline();
@@ -441,12 +615,30 @@ function loadForm(it) {
   $("az").value = r?.azimuth_deg ?? ""; $("tol").value = r?.azimuth_tol_deg ?? "";
   $("lat").value = r?.lat ?? ""; $("lng").value = r?.lng ?? "";
   $("postol").value = r?.position_tol_m ?? "";
+  $("hgt").value = r?.height_m ?? ""; $("hgttol").value = r?.height_tol_m ?? ""; $("mount").value = r?.mount ?? "";
+  $("hgt").placeholder = it.height ? `${it.height} (fitted)` : "5 (assumed)";
   $("note").value = r?.note ?? ""; $("source").value = r?.source || DEFAULT_SOURCE;
   $("scope").value = r ? (epochIndex(r.epoch) === null ? "all" : "epoch") : (it.nEpochs > 1 ? "epoch" : "all");
-  flag = r?.flag || "";
+  flag = r?.flag || ""; setParts(r?.wrong_parts);
+  const others = items.filter(x => x.camId === it.camId && x !== it && reviewOf(x) && reviewOf(x) !== r);
+  $("copyRow").style.display = others.length ? "" : "none";
+  $("copyFrom").replaceChildren(...others.map(x => {
+    const o = document.createElement("option"); o.value = x.epoch; o.textContent = `${x.epoch} (from ${x.start || "?"})`; return o; }));
   document.querySelectorAll(".flagbtns button").forEach(b => b.classList.toggle("on", b.dataset.flag === flag));
   $("del").disabled = !r;
   setDirty(false, r ? `Reviewed ${r.date || ""}${epochIndex(r.epoch) === null ? " (all epochs)" : ""}` : "Not reviewed yet");
+}
+function copyReview(all) {
+  const it = view[cur], from = items.find(x => x.camId === it.camId && String(x.epoch) === $("copyFrom").value), r = from && reviewOf(from);
+  if (!r) return;
+  $("lat").value = r.lat ?? ""; $("lng").value = r.lng ?? ""; $("postol").value = r.position_tol_m ?? "";
+  if (all) {
+    $("az").value = r.azimuth_deg ?? ""; $("tol").value = r.azimuth_tol_deg ?? ""; $("hgt").value = r.height_m ?? "";
+    $("hgttol").value = r.height_tol_m ?? ""; $("mount").value = r.mount ?? ""; $("note").value = r.note ?? "";
+    $("source").value = r.source || DEFAULT_SOURCE; flag = r.flag || ""; setParts(r.wrong_parts);
+    document.querySelectorAll(".flagbtns button").forEach(b => b.classList.toggle("on", b.dataset.flag === flag));
+  } else tickParts();
+  setDirty(true, r.lat ? undefined : "That review has no position of its own: the published one is kept"); drawMap();
 }
 function setDirty(d, msg, cls) {
   dirty = d;
@@ -454,29 +646,46 @@ function setDirty(d, msg, cls) {
 }
 function markDirty() { setDirty(true); }
 
-async function post(body) {
-  const res = await fetch("/api/review", {method: "POST", headers: {"Content-Type": "application/json"},
+async function post(body, url = "/api/review") {
+  const res = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"},
                                           body: JSON.stringify(body)});
   const out = await res.json();
   if (!res.ok) throw new Error(out.error || res.statusText);
   return out;
 }
+const undoStack = [];                    // [{it, before: [stored row or {camId, epoch, delete}, ...]}]
+function remember(it, epochs) {
+  undoStack.push({it, before: epochs.map(e => rows.find(r => r.camId === it.camId && epochIndex(r.epoch) === epochIndex(e))
+                                                || {camId: it.camId, epoch: e, delete: true})});
+}
+async function undo() {
+  const u = undoStack.at(-1); if (!u) return;
+  if (dirty && !confirm("Discard the unsaved changes and undo the last save?")) return;
+  try { for (const r of u.before) rows = await post(r); }
+  catch (e) { setDirty(true, "Undo failed: " + e.message, "err"); return; }
+  undoStack.pop(); $("undo").disabled = !undoStack.length; dirty = false;
+  refilter(key(u.it), true);
+  const i = view.indexOf(u.it);
+  if (i >= 0) { select(i, true); setDirty(false, "Last save undone"); }
+  else if (cur < 0 && view.length) select(0, true);
+}
 async function save(next) {
   const it = view[cur]; if (!it) return;
   const body = {camId: it.camId, epoch: $("scope").value === "all" ? "" : `epoch${it.epoch}`,
-    flag, azimuth_deg: $("az").value, azimuth_tol_deg: $("tol").value, lat: $("lat").value, lng: $("lng").value,
-    position_tol_m: $("postol").value, source: $("source").value, note: $("note").value.replace(/\s*\n\s*/g, " ").trim()};
-  if (!body.flag && !body.azimuth_deg && !body.note && !body.lat && !body.position_tol_m) { setDirty(true, "Nothing to save: set a flag, an azimuth, a position or a comment", "err"); return; }
+    flag, ...formValues(), source: $("source").value, note: $("note").value.replace(/\s*\n\s*/g, " ").trim()};
+  if (!body.flag && !body.azimuth_deg && !body.note && !body.lat && !body.position_tol_m && !body.height_m && !body.mount) { setDirty(true, "Nothing to save: set a flag, an azimuth, a position or a comment", "err"); return; }
   if ((body.lat === "") !== (body.lng === "")) { setDirty(true, "Give both lat and lng, or neither", "err"); return; }
   // switching scope: drop the review stored under the other scope, so it cannot shadow this one
   const old = reviewOf(it);
+  const moved = old && epochIndex(old.epoch) !== epochIndex(body.epoch) && $("scope").value === "all" && epochIndex(old.epoch) === it.epoch;
+  remember(it, moved ? [body.epoch, old.epoch] : [body.epoch]);
   try {
-    if (old && epochIndex(old.epoch) !== epochIndex(body.epoch) && $("scope").value === "all"
-        && epochIndex(old.epoch) === it.epoch) {
+    if (moved) {
       rows = await post({camId: it.camId, epoch: old.epoch, delete: true});
     }
     rows = await post(body);
-  } catch (e) { setDirty(true, "Save failed: " + e.message, "err"); return; }
+  } catch (e) { if (!moved) undoStack.pop(); setDirty(true, "Save failed: " + e.message, "err"); return; }
+  finally { $("undo").disabled = !undoStack.length; }
   const k = key(it), oldCur = cur;
   setDirty(false, "Saved");
   refilter(k, true);
@@ -486,13 +695,14 @@ async function save(next) {
     if (n < view.length) select(n, true);
     else if (i >= 0) { cur = i; markSel(); loadForm(it); setDirty(false, "Saved · end of list"); }
     else if (view.length) select(view.length - 1, true);
-  } else { loadForm(it); setDirty(false, "Saved"); drawMap(); }
+  } else { loadForm(it); showCheck(it); setDirty(false, "Saved"); drawMap(); }
 }
 async function del() {
   const it = view[cur]; const r = it && reviewOf(it);
   if (!r || !confirm(`Delete the review of ${it.camId}${epochIndex(r.epoch) === null ? " (all epochs)" : ` epoch ${it.epoch}`}?`)) return;
-  try { rows = await post({camId: it.camId, epoch: r.epoch, delete: true}); }
-  catch (e) { setDirty(true, "Delete failed: " + e.message, "err"); return; }
+  remember(it, [r.epoch]);
+  try { rows = await post({camId: it.camId, epoch: r.epoch, delete: true}); $("undo").disabled = false; }
+  catch (e) { undoStack.pop(); setDirty(true, "Delete failed: " + e.message, "err"); return; }
   refilter(key(it), true);
   if (view[cur] && key(view[cur]) === key(it)) { loadForm(it); drawMap(); }
   else if (view.length) select(Math.min(view.length - 1, Math.max(0, cur)), true);
@@ -503,7 +713,28 @@ const map = L.map("map", {zoomControl: true, maxZoom: 20}).setView([39, -98], 4)
 const imagery = L.tileLayer(TILES, {maxNativeZoom: 16, maxZoom: 20, attribution: "USGS The National Map"}).addTo(map);
 const topo = L.tileLayer(TILES.replace("USGSImageryOnly", "USGSImageryTopo"),
                          {maxNativeZoom: 16, maxZoom: 20, attribution: "USGS The National Map"});
-L.control.layers({"USGS imagery": imagery, "USGS imagery + topo": topo}, null, {position: "topright"}).addTo(map);
+const photo = L.layerGroup().addTo(map), relief = L.layerGroup(), seen = L.layerGroup().addTo(map);
+L.control.layers({"USGS imagery": imagery, "USGS imagery + topo": topo},
+                 {"Sharp aerial photo": photo, "Lidar relief": relief, "Ground in view": seen}, {position: "topright"}).addTo(map);
+let aerialFor = null;
+function showAerial(it) {                // one image per camera, from the local server's cache
+  if (aerialFor === it.dir) return;
+  aerialFor = it.dir; photo.clearLayers(); relief.clearLayers();
+  if (!it.aerial) return;
+  const src = (x, kind) => `/aerial/${encodeURIComponent(x.dir)}/${kind}`;
+  const add = (group, kind) => L.imageOverlay(src(it, kind), it.aerial, {className: "aerial", attribution: "USGS, USDA NAIP, 3DEP"}).addTo(group);
+  $("aerialNote").textContent = "Loading the sharp aerial photo…";
+  const after = text => () => {
+    if (aerialFor !== it.dir) return;
+    $("aerialNote").textContent = text;
+    const nx = view.slice(cur + 1).find(x => x.dir !== it.dir && x.aerial);      // have the next one ready
+    if (nx) new Image().src = src(nx, "photo");
+  };
+  add(photo, "photo").on("load", after("")).on("error", after("No sharp aerial photo here"));
+  if (map.hasLayer(relief)) add(relief, "relief");
+}
+map.on("overlayadd", e => { if (e.layer === relief && !relief.getLayers().length) { const it = view[cur]; if (it?.aerial)
+  L.imageOverlay(`/aerial/${encodeURIComponent(it.dir)}/relief`, it.aerial, {attribution: "USGS 3DEP"}).addTo(relief); } });
 L.control.scale({imperial: false}).addTo(map);
 const overlay = L.layerGroup().addTo(map);
 const legend = L.control({position: "bottomright"});
@@ -513,10 +744,11 @@ legend.onAdd = () => {
     '<div><i style="background:#fff;outline:1px solid #888"></i>Pipeline 95% interval</div>' +
     '<div><i style="background:#ff7a1a"></i>Reviewed view ± tolerance</div>' +
     '<div><i style="background:none;outline:2px dotted #ff7a1a"></i>Position ± tolerance</div>' +
+    '<div><i style="background:#c8f031;height:8px;opacity:.7"></i>Ground in view (100 m)</div>' +
     '<div><i style="background:#9b59b6"></i>Stated in description</div>' +
     '<div><i style="background:#16a3a3"></i>Description: up/downstream</div>' +
     '<div><i style="background:#3fe0ff;outline:1px solid #0b2530"></i>Upstream (NHD flowline)</div>' +
-    '<div><i style="background:#ffcc33"></i>Sun, shown frame</div>';
+    '<div><i style="background:#ffcc33"></i>Sun, shown frame</div>' + '<div class="small" id="aerialNote"></div>';
   return d;
 };
 legend.addTo(map);
@@ -586,13 +818,17 @@ function drawMap(recenter) {
   }
   L.circleMarker(cam, {radius: 6, color: "#1d2329", weight: 1.5, fillColor: "#fff", fillOpacity: 1, interactive: false})
     .addTo(overlay);
+  points().forEach((p, i) => { if (p.lat != null) L.marker([p.lat, p.lng], {interactive: false,
+    icon: L.divIcon({className: "", html: `<div class="pin">${i + 1}</div>`, iconSize: [18, 18]})}).addTo(overlay); });
   // reviewed view
   const lat = parseFloat($("lat").value), lng = parseFloat($("lng").value);
   const rc = Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : cam;
   if (rc !== cam) {
     L.polyline([cam, rc], {color: "#ff7a1a", weight: 1, dashArray: "3 4", interactive: false}).addTo(overlay);
-    L.circleMarker(rc, {radius: 6, color: "#ff7a1a", weight: 2, fillColor: "#fff", fillOpacity: 1, interactive: false}).addTo(overlay);
   }
+  if (!dragging) camMark.setLatLng(rc);
+  camMark.addTo(map); camMark.getElement()?.firstChild?.classList.toggle("placed", rc !== cam);
+  drawSeen(it);
   const ptol = parseFloat($("postol").value) || (rc !== cam ? POS_TOL : 0);
   if (ptol > 0)
     L.circle(rc, {radius: ptol, color: "#ff7a1a", weight: 2, dashArray: "2 5", fillOpacity: 0.08, interactive: false}).addTo(overlay);
@@ -607,17 +843,44 @@ function drawMap(recenter) {
       L.polyline(arc(rc, az - tol, 2 * tol, R * 1.12), {color: "#ff7a1a", weight: 4, interactive: false}).addTo(overlay);
   }
 }
+// the camera, to drag
+let dragging = false;
+const camMark = L.marker([0, 0], {draggable: true, title: "Drag to move the camera", zIndexOffset: 1000,
+  icon: L.divIcon({className: "", html: '<div class="cammark"></div>', iconSize: [14, 14]})});
+function placeCamera(ll) {
+  $("lat").value = ll.lat.toFixed(6); $("lng").value = ll.lng.toFixed(6);
+  if ($("postol").value === "") $("postol").value = POS_TOL;
+  tickParts(); markDirty(); drawMap();
+}
+camMark.on("dragstart", () => { dragging = true; }).on("drag", () => placeCamera(camMark.getLatLng()))
+  .on("dragend", () => { dragging = false; placeCamera(camMark.getLatLng()); solve(); });
+
+// the ground in view for what the form says (flat ground, up to 100 m)
+let seenKey = "", seenTimer = null;
+function drawSeen(it) {
+  const f = formValues(), body = {dir: it.dir, epochDir: it.epochDir, lat: f.lat, lng: f.lng, height_m: f.height_m, azimuth_deg: f.azimuth_deg};
+  const k = JSON.stringify(body);
+  if (k === seenKey) return;
+  seenKey = k; clearTimeout(seenTimer);
+  seenTimer = setTimeout(async () => {
+    let out = null;
+    try { out = await post(body, "/api/preview"); } catch (e) { /* no camera model */ }
+    if (k !== seenKey) return;
+    seen.clearLayers();
+    if (out?.geometry) L.geoJSON(out.geometry, {interactive: false, style: {color: "#c8f031", weight: 1.5, fillOpacity: 0.22}}).addTo(seen);
+  }, 120);
+}
 map.on("zoomend", () => drawMap());
 map.on("click", e => {
   const it = view[cur]; if (!it || it.lat == null) return;
-  if (e.originalEvent.shiftKey) {
-    $("lat").value = e.latlng.lat.toFixed(6); $("lng").value = e.latlng.lng.toFixed(6);
-    if ($("postol").value === "") $("postol").value = POS_TOL;
-  } else {
+  if (e.originalEvent.shiftKey) { placeCamera(e.latlng); solve(); return; }
+  if (matching) { addHalf({lat: e.latlng.lat, lng: e.latlng.lng}); return; }
+  {
     const lat = parseFloat($("lat").value), lng = parseFloat($("lng").value);
     const c = Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : [it.lat, it.lng];
     $("az").value = bearing(c, e.latlng).toFixed(1);
     if ($("tol").value === "") $("tol").value = 22.5;
+    tickParts();
   }
   markDirty(); drawMap();
 });
@@ -644,7 +907,11 @@ function openLightbox(list, j) {
     `${list[j].cap}  (${j + 1}/${list.length})  ← → to browse, Esc to close`;
   $("lightbox").style.display = "flex";
 }
-$("camImg").onclick = () => {
+$("camImg").onclick = e => {
+  if (matching && fr.list.length) {
+    const b = $("camImg").getBoundingClientRect();
+    addHalf({u: (e.clientX - b.left) / b.width, v: (e.clientY - b.top) / b.height}); return;
+  }
   if (fr.list.length) openLightbox(fr.list.map(f => ({src: f.full, cap: `${f.local || f.utc} · ${f.dayType} · sun ${f.sunAz}°/${f.sunEl}°`})), fr.j);
   else if (fr.fallback) openLightbox([{src: fr.fallback.src, cap: fr.fallback.f}], 0);
 };
@@ -655,12 +922,21 @@ $("lightbox").onclick = closeLightbox;
 
 // ---------- wiring ----------
 document.querySelectorAll(".flagbtns button").forEach(b => b.onclick = () => setFlag(b.dataset.flag));
-for (const id of ["az", "tol", "lat", "lng", "postol"]) $(id).addEventListener("input", () => { markDirty(); drawMap(); });
-for (const id of ["note", "source", "scope"]) $(id).addEventListener("input", markDirty);
+for (const id of ["az", "tol", "lat", "lng", "postol", "hgt"]) $(id).addEventListener("input", () => { markDirty(); drawMap(); });
+for (const id of ["note", "source", "scope", "hgttol", "mount"]) $(id).addEventListener("input", markDirty);
 $("save").onclick = () => save(false);
 $("saveNext").onclick = () => save(true);
 $("usePipe").onclick = usePipeline;
 $("del").onclick = del;
+$("undo").onclick = undo;
+$("copyPos").onclick = () => copyReview(false); $("copyAll").onclick = () => copyReview(true);
+$("match").onclick = () => setMatching(!matching);
+$("matchClear").onclick = () => { points().length = 0; pointsChanged(); };
+partBoxes().forEach(b => b.onchange = () => { markDirty(); solve(); });
+for (const id of ["lat", "lng", "postol"]) $(id).addEventListener("change", solve);
+new ResizeObserver(showPins).observe($("cam")); $("camImg").addEventListener("load", showPins);
+$("sortSel").onchange = e => { st.sort = e.target.value; localStorage.setItem("hivisReviewSort", st.sort); refilter(); };
+$("onlyCheck").onchange = e => { st.onlyCheck = e.target.checked; refilter(); };
 $("q").addEventListener("input", e => { st.q = e.target.value; refilter(); });
 $("statusSel").onchange = e => { st.status = e.target.value; refilter(); };
 window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
@@ -676,6 +952,7 @@ document.addEventListener("keydown", e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(false); return; }
   const tag = document.activeElement.tagName;
   if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) { if (e.key === "Escape") document.activeElement.blur(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === "j" || e.key === "ArrowDown") { e.preventDefault(); select(cur + 1); }
@@ -686,6 +963,8 @@ document.addEventListener("keydown", e => {
   else if (k === "m") setView(VIEWS[(VIEWS.indexOf(curView) + 1) % VIEWS.length]);
   else if (e.key === "[" || e.key === ",") showFrame(fr.j - 1);
   else if (e.key === "]" || e.key === ".") showFrame(fr.j + 1);
+  else if (k === "l") setMatching(!matching);
+  else if (e.key === "Escape" && matching) setMatching(false);
   else if (k === "n") { e.preventDefault(); $("note").focus(); }
   else if (k === "/") { e.preventDefault(); $("q").focus(); }
 });
@@ -695,6 +974,7 @@ document.addEventListener("keydown", e => {
   items = a.items; rows = r;
   $("outdir").textContent = `${a.outputDir} → ${a.reviewFile}`;
   buildChips();
+  st.sort = localStorage.getItem("hivisReviewSort") || "attention"; $("sortSel").value = st.sort;
   setView(localStorage.getItem("hivisReviewView") || "split");
   const [hc, he] = decodeURIComponent(location.hash.slice(1)).split("/");
   refilter(undefined, true);

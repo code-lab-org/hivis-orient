@@ -169,3 +169,25 @@ def test_a_camera_somewhere_else_has_no_usable_cell_size(tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path / "d", output_dir=tmp_path / "out")
     (row,) = fp.analyze("X", s, tmp_path / "out", None, tmp_path / "fp", None, 100.0, 5.0, True)
     assert row["status"] == "check" and row["min_cell_m"] is None and row["overlap_100m"] > 0
+
+
+def test_a_reviewer_knows_what_is_wrong_and_how_high(tmp_path, monkeypatch):
+    ep = _finished(tmp_path)
+    review = {"flag": "wrong", "wrong_parts": "position;azimuth;tilt", "azimuth_deg": None, "azimuth_tol_deg": 22.5,
+              "lat": None, "lng": None, "height_m": 9.0, "height_tol_m": 1.8}
+    monkeypatch.setattr(fp.reviews, "lookup", lambda cam, epoch: review)
+    view, *_, src = fp.view_of(ep)
+    assert (view.height, src) == (9.0, "reviewed") and view.height_log_sd == pytest.approx(0.1)
+    assert view.p_yaw.max() == view.p_yaw.min() and view.position_sd == fp.WRONG_POSITION_SD_M
+    assert view.pitch_sd == view.roll_sd == fp.WRONG_TILT_SD_DEG
+    monkeypatch.setattr("hivis_orient.report.basemap.imagery_patch", lambda *a, **k: None)
+    s = Settings(data_dir=tmp_path / "d", output_dir=tmp_path / "out")
+    (row,) = fp.analyze("X", s, tmp_path / "out", None, tmp_path / "fp", None, 100.0, 5.0, False)
+    assert row["status"] == "check" and "azimuth is wrong" in row["flags"]
+
+
+def test_seen_polygon_matches_the_map():
+    geometry, area = fp.seen_polygon(CAM, 5.0, 40.0, -90.0)
+    lon = np.array(geometry["coordinates"][0])[:, 0]
+    assert geometry["type"] == "Polygon" and lon.min() > -90.0001 and lon.max() == pytest.approx(-90 + 100 / 85394, abs=5e-5)
+    assert area == pytest.approx(fp.footprint(SURE, cell_m=2.5, n_draws=2).best.sum() * 2.5 ** 2, rel=0.02)
